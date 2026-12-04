@@ -23,6 +23,7 @@ final class AudioCaptureService {
     private(set) var engineReplacementCount = 0
     private let lock = NSLock()
     private var buffers: [AVAudioPCMBuffer] = []
+    private var inputSelection = InputSelection()
     private var isCapturing = false
     var isCaptureActive: Bool {
         lock.lock()
@@ -209,8 +210,16 @@ final class AudioCaptureService {
     /// also open a durable recording checkpoint for this take — see
     /// `RecordingCheckpointStore`. Omitting `sessionId` (a Teach take)
     /// just means no checkpoint is written.
-    func startCapture(sessionId: SessionID? = nil, edgeName: String = "") {
+    @discardableResult
+    func startCapture(sessionId: SessionID? = nil, edgeName: String = "", preferredChannels: [String: Int] = [:]) -> Bool {
+        var selection = InputSelection()
+        if isEngineRunning, let input = Self.inputChannels(forUID: activeDeviceUID) {
+            selection = InputSelection(channels: input.channels, preferred: preferredChannels[input.uid])
+            guard !selection.indices(count: input.channels.count).isEmpty else { return false }
+        }
+
         lock.lock()
+        inputSelection = selection
         buffers.removeAll()
         isCapturing = true
         captureStartTime = Date()
@@ -222,13 +231,14 @@ final class AudioCaptureService {
         currentEdgeName = edgeName
         checkpointSegmentIndex = 0
 
-        guard let sessionId else { return }
-        let sampleRate = Int(deviceSampleRate)
-        guard sampleRate > 0 else { return }
-        beginCheckpointWriter(
-            takeId: RecordingCheckpointStore.edgeTakeId(sessionId), sessionId: sessionId,
-            sampleRate: sampleRate, edgeName: edgeName, generation: generation
-        )
+        let sampleRate = sessionId == nil ? 0 : Int(deviceSampleRate)
+        if let sessionId, sampleRate > 0 {
+            beginCheckpointWriter(
+                takeId: RecordingCheckpointStore.edgeTakeId(sessionId), sessionId: sessionId,
+                sampleRate: sampleRate, edgeName: edgeName, generation: generation
+            )
+        }
+        return true
     }
 
     /// Shared by `startCapture` and `resumeCheckpointSegmentIfNeeded` —
@@ -256,6 +266,7 @@ final class AudioCaptureService {
         lock.lock()
         isCapturing = false
         let captured = buffers
+        let selection = inputSelection
         let startTime = captureStartTime
         buffers = []
         captureStartTime = nil
@@ -266,7 +277,7 @@ final class AudioCaptureService {
         guard !captured.isEmpty, let startTime else { return nil }
 
         let duration = Date().timeIntervalSince(startTime)
-        guard let picked = Self.monoTake(from: captured) else { return nil }
+        guard let picked = Self.monoTake(from: captured, selection: selection) else { return nil }
         let sourceRate = deviceSampleRate
         let mono = Self.normalized(picked, sampleRate: sourceRate)
 
@@ -464,20 +475,18 @@ final class AudioCaptureService {
     /// engine-restart segment boundary) has since installed a different
     /// writer, this generation no longer matches `checkpointWriter?.generation` and the
     /// buffer is dropped rather than appended into the wrong take.
-    private func appendToCheckpoint(_ buffer: AVAudioPCMBuffer, generation: Int) {
+    private func appendToCheckpoint(_ buffer: AVAudioPCMBuffer, generation: Int, selection: InputSelection) {
         guard let writer = checkpointWriter, writer.generation == generation else { return }
-        writer.append(Self.checkpointSamples(buffer))
+        writer.append(Self.checkpointSamples(buffer, selection: selection))
     }
 
-    /// Every channel summed. The best channel can't be known until the take
-    /// ends, and an average would divide the microphone by the channel count:
-    /// 26 dB on a 20-channel interface. Float samples can't clip, and
-    /// `levelled` brings a recovered take to the right level.
-    static func checkpointSamples(_ buffer: AVAudioPCMBuffer) -> [Float] {
+    /// Keep the eligible inputs as a sum until the take ends. A pinned input
+    /// is used on its own. Recovery levels the resulting mono audio.
+    static func checkpointSamples(_ buffer: AVAudioPCMBuffer, selection: InputSelection = InputSelection()) -> [Float] {
         guard let channelData = buffer.floatChannelData else { return [] }
         let frameCount = Int(buffer.frameLength)
         var samples = [Float](repeating: 0, count: frameCount)
-        for channel in 0..<Int(buffer.format.channelCount) {
+        for channel in selection.indices(count: Int(buffer.format.channelCount)) {
             for frame in 0..<frameCount { samples[frame] += channelData[channel][frame] }
         }
         return samples
@@ -520,6 +529,7 @@ final class AudioCaptureService {
     func finishHandlingAudioBuffer(_ copy: AVAudioPCMBuffer, generation: Int) {
         lock.lock()
         let stillValid = isCapturing && captureGeneration == generation
+        let selection = inputSelection
         if stillValid {
             buffers.append(copy)
         }
@@ -534,10 +544,11 @@ final class AudioCaptureService {
         // install/rename that raced ahead of this dispatch is still caught
         // there even though the RAM-side check above already passed.
         checkpointQueue.async { [weak self] in
-            self?.appendToCheckpoint(copy, generation: generation)
+            self?.appendToCheckpoint(copy, generation: generation, selection: selection)
         }
 
-        if let onLevel, let channelData = copy.floatChannelData {
+        if let onLevel, let channelData = copy.floatChannelData,
+           let meterChannel = selection.indices(count: Int(copy.format.channelCount)).first {
             // Coalesce level updates to ~30 Hz. The tap delivers ~47 buffers/s
             // (1024 frames @ 48 kHz); forwarding every one re-renders the
             // waveform indicator on the main run loop that fast, pressuring the
@@ -548,10 +559,86 @@ final class AudioCaptureService {
                 lastLevelDispatch = now
                 let frameCount = vDSP_Length(copy.frameLength)
                 var rms: Float = 0
-                vDSP_rmsqv(channelData[0], 1, &rms, frameCount)
+                vDSP_rmsqv(channelData[meterChannel], 1, &rms, frameCount)
                 DispatchQueue.main.async { onLevel(rms) }
             }
         }
+    }
+
+    struct InputChannel: Identifiable {
+        let id: Int
+        let name: String
+
+        var isLoopback: Bool {
+            let label = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return label.hasPrefix("loopback") || label.range(of: #"^loop\s*\d+\b"#, options: .regularExpression) != nil
+        }
+    }
+
+    struct InputSelection: Sendable {
+        let pinned: Int?
+        let excluded: Set<Int>
+
+        init(channels: [InputChannel] = [], preferred: Int? = nil) {
+            pinned = preferred
+            excluded = Set(channels.filter(\.isLoopback).map(\.id))
+        }
+
+        func indices(count: Int) -> [Int] {
+            if let pinned {
+                return pinned > 0 && pinned <= count ? [pinned - 1] : []
+            }
+            return (0..<count).filter { !excluded.contains($0 + 1) }
+        }
+    }
+
+    /// Core Audio input elements are numbered from one. Interfaces which
+    /// expose no channel labels still offer their numbered inputs.
+    static func inputChannels(forUID uid: String) -> (uid: String, channels: [InputChannel])? {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+        let id: AudioDeviceID
+        if uid.isEmpty {
+            var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                                                      mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
+            var device = AudioDeviceID(kAudioObjectUnknown)
+            var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+            guard AudioObjectGetPropertyData(system, &address, 0, nil, &size, &device) == noErr,
+                  device != kAudioObjectUnknown else { return nil }
+            id = device
+        } else {
+            guard let device = try? audioDeviceID(forUID: uid) else { return nil }
+            id = device
+        }
+
+        guard let actualUID = audioString(id, selector: kAudioDevicePropertyDeviceUID,
+                                          scope: kAudioObjectPropertyScopeGlobal, element: 0) else { return nil }
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreamConfiguration,
+                                                  mScope: kAudioDevicePropertyScopeInput, mElement: 0)
+        var bytes: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &address, 0, nil, &bytes) == noErr,
+              bytes >= MemoryLayout<AudioBufferList>.size else { return nil }
+        let memory = UnsafeMutableRawPointer.allocate(byteCount: Int(bytes), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { memory.deallocate() }
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &bytes, memory) == noErr else { return nil }
+        let streams = UnsafeMutableAudioBufferListPointer(memory.assumingMemoryBound(to: AudioBufferList.self))
+        let count = streams.reduce(0) { $0 + Int($1.mNumberChannels) }
+        let channels = (0..<count).map { index in
+            let element = index + 1
+            let name = audioString(id, selector: kAudioObjectPropertyElementName,
+                                   scope: kAudioDevicePropertyScopeInput, element: UInt32(element))
+            let label = name?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return InputChannel(id: element, name: label.map { $0.isEmpty ? "Input \(element)" : $0 } ?? "Input \(element)")
+        }
+        return (actualUID, channels)
+    }
+
+    private static func audioString(_ id: AudioDeviceID, selector: AudioObjectPropertySelector,
+                                    scope: AudioObjectPropertyScope, element: AudioObjectPropertyElement) -> String? {
+        var address = AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
+        var value: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout.size(ofValue: value))
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value?.takeRetainedValue() as String?
     }
 
     private static func audioDeviceID(forUID wantedUID: String) throws -> AudioDeviceID {
@@ -658,32 +745,37 @@ final class AudioCaptureService {
     /// carry signal in at least `minimumActiveFraction` of frames; the
     /// best channel and any within `channelSelectionWindowDB` of it are
     /// averaged.
-    static func monoTake(from buffers: [AVAudioPCMBuffer]) -> MonoTake? {
+    static func monoTake(from buffers: [AVAudioPCMBuffer], selection: InputSelection = InputSelection()) -> MonoTake? {
         guard let first = buffers.first(where: { $0.floatChannelData != nil }) else { return nil }
         let channelCount = max(1, Int(first.format.channelCount))
         let sampleRate = first.format.sampleRate
+        let allowed = selection.indices(count: channelCount)
+        guard !allowed.isEmpty else { return nil }
         var channels = [[Float]](repeating: [], count: channelCount)
         for buffer in buffers {
             guard let channelData = buffer.floatChannelData else { continue }
             let frameCount = Int(buffer.frameLength)
             let available = min(channelCount, Int(buffer.format.channelCount))
-            for ch in 0..<channelCount {
-                let source = ch < available ? ch : 0
-                channels[ch].append(contentsOf: UnsafeBufferPointer(start: channelData[source], count: frameCount))
+            for ch in allowed {
+                if ch < available {
+                    channels[ch].append(contentsOf: UnsafeBufferPointer(start: channelData[ch], count: frameCount))
+                } else {
+                    channels[ch].append(contentsOf: repeatElement(0, count: frameCount))
+                }
             }
         }
-        guard let frameCount = channels.first?.count, frameCount > 0 else { return nil }
+        let frameCount = channels[allowed[0]].count
+        guard frameCount > 0 else { return nil }
 
         let frameLength = max(1, Int(sampleRate * analysisFrameSeconds))
         struct Score { var sustained: Float; var active: Float }
-        let scores: [Score] = channels.map { channel in
-            let levels = frameLevelsDBFS(channel, frameLength: frameLength)
+        let ranked = allowed.map { index in
+            let levels = frameLevelsDBFS(channels[index], frameLength: frameLength)
             let sorted = levels.sorted()
             let median = sorted.isEmpty ? -180 : sorted[sorted.count / 2]
             let active = levels.isEmpty ? 0 : Float(levels.filter { $0 > activeFrameFloorDBFS }.count) / Float(levels.count)
-            return Score(sustained: median, active: active)
-        }
-        let ranked = scores.enumerated().sorted { $0.element.sustained > $1.element.sustained }
+            return (offset: index, element: Score(sustained: median, active: active))
+        }.sorted { $0.element.sustained > $1.element.sustained }
         let eligible = ranked.filter { $0.element.active >= minimumActiveFraction }
         let pool = eligible.isEmpty ? Array(ranked.prefix(1)) : eligible
         let best = pool[0].element.sustained

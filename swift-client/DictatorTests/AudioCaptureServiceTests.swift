@@ -313,6 +313,33 @@ final class AudioCaptureServiceTests: XCTestCase {
         XCTAssertGreaterThan(take.channelRanking.first!.activeFraction, 0.5)
     }
 
+    func testAutoKeepsSpeechAndRecoveryOnTheMicWhenLoopbackIsLouder() throws {
+        let names = ["Input 1", "Loop 1", "Loopback 2"]
+        let inputs = names.enumerated().map { AudioCaptureService.InputChannel(id: $0.offset + 1, name: $0.element) }
+        let selection = AudioCaptureService.InputSelection(channels: inputs)
+        let mic = tone(310, amplitude: 0.01, seconds: 1, sampleRate: 44_100)
+        let playback = tone(731, amplitude: 0.2, seconds: 1, sampleRate: 44_100)
+        let buffer = makeBuffer(sampleRate: 44_100, channels: [mic, playback, playback])
+
+        let take = try XCTUnwrap(AudioCaptureService.monoTake(from: [buffer], selection: selection))
+        XCTAssertEqual(take.channelLabel, "ch1")
+        XCTAssertEqual(take.samples, mic)
+        XCTAssertEqual(AudioCaptureService.checkpointSamples(buffer, selection: selection), mic)
+    }
+
+    func testExplicitChannelSkipsAllOtherInputsAndDoesNotFallBackWhenMissing() throws {
+        let mic = tone(310, amplitude: 0.01, seconds: 1, sampleRate: 44_100)
+        let playback = tone(731, amplitude: 0.2, seconds: 1, sampleRate: 44_100)
+        let buffer = makeBuffer(sampleRate: 44_100, channels: [playback, mic])
+        let selection = AudioCaptureService.InputSelection(preferred: 2)
+
+        let take = try XCTUnwrap(AudioCaptureService.monoTake(from: [buffer], selection: selection))
+        XCTAssertEqual(take.channelLabel, "ch2")
+        XCTAssertEqual(take.samples, mic)
+        XCTAssertEqual(AudioCaptureService.checkpointSamples(buffer, selection: selection), mic)
+        XCTAssertNil(AudioCaptureService.monoTake(from: [buffer], selection: .init(preferred: 3)))
+    }
+
     func testNormalizationLiftsAQuietTakeButNeverASilentOrLoudOne() throws {
         let quiet = tone(300, amplitude: 0.003, seconds: 0.3, sampleRate: 16_000) // about -53 dBFS RMS
         let take = try XCTUnwrap(AudioCaptureService.monoTake(from: [makeBuffer(sampleRate: 16_000, channels: [quiet])]))

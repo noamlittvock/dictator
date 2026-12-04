@@ -48,6 +48,24 @@ struct GeneralSettingsPage: View {
                     .labelsHidden()
                     .fixedSize()
                 }
+                if let input = AudioCaptureService.inputChannels(forUID: settings.audioInputDeviceUID),
+                   input.channels.count > 1 || settings.microphoneChannels[input.uid] != nil {
+                    SettingsDivider()
+                    let selection = inputChannelBinding(uid: input.uid)
+                    SettingsRow(title: "Input channel", detail: "Auto skips inputs labeled as loopback.") {
+                        Picker("Input channel", selection: selection) {
+                            Text("Auto").tag(0)
+                            if selection.wrappedValue != 0, !input.channels.contains(where: { $0.id == selection.wrappedValue }) {
+                                Text("Input \(selection.wrappedValue) (unavailable)").tag(selection.wrappedValue)
+                            }
+                            ForEach(input.channels) { channel in
+                                Text(channel.name).tag(channel.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                }
             }
 
             if !DictatorAppIntentsBuild.enabled {
@@ -167,6 +185,13 @@ struct GeneralSettingsPage: View {
             return "That microphone isn’t connected. Your Mac’s sound settings are used until it is."
         }
         return "Used whenever you dictate on this Mac."
+    }
+
+    private func inputChannelBinding(uid: String) -> Binding<Int> {
+        Binding(
+            get: { settings.microphoneChannels[uid] ?? 0 },
+            set: { settings.microphoneChannels[uid] = $0 == 0 ? nil : $0 }
+        )
     }
 
     private func loadDevices() {

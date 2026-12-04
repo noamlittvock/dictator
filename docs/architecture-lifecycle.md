@@ -16,7 +16,7 @@ Your Macs › After login lists each Mac’s actual startup report and explains 
 
 An explicit --enable-login launch argument enables this installed app’s own registration for setup tooling; ordinary launches never change the user’s choice. It respects macOS approval and logs the resulting status. Hosted tests bypass startup initialization and use injected login operations, never real registration.
 
-A saved recording holds every input channel summed, because the microphone's channel isn't known until the take ends. A retry levels it as live dictation is levelled (`AudioCaptureService.levelled`) before any speech source hears it.
+A saved recording holds the selected input, or a sum of eligible inputs in Auto. The input policy is set at the start of the take and excludes channels identified by Core Audio as loopback in Auto. A manual choice is stored per input device on that Mac. A retry levels it as live dictation is levelled (`AudioCaptureService.levelled`) before any speech source hears it.
 
 A retry on a connected Mac uses its speech sources in their configured order, then its main Mac if those fail, so it needs no speech server key while connected. `RecoverySpeechPlan.steps` adds that last step whatever the sources are.
 
