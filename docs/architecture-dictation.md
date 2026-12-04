@@ -2,6 +2,10 @@
 
 [Architecture overview](architecture.md) · [Development](development.md)
 
+## Short connection interruptions
+
+A recording can survive a replacement connection when both the microphone Mac and the Mac that started dictation advertise support. The main Mac holds the existing session for up to six seconds. A lost connection never starts a new capture after a local key release. Stop or cancel is replayed only after the same session returns, and the main Mac accepts only one complete upload for that session. An interruption that lasts longer leaves the recorded part in History & Privacy.
+
 ## One dictation, start to finish
 
 1. **Key down** on the Mac you're using (`HotkeyService`, an event tap on the dictation keys, Right ⌥ unless you chose others). That Mac is the initiator unless another Mac reports the same gesture during a short settling window. The broker waits up to 150 ms when another Mac has the freshest focus claim, or when the pressing Mac has no microphone, no chosen recorder is available, and another connected Mac could record. Matching presses from multiple Macs are evidence of one keyboard shared over Universal Control; focus claims then choose only among those pressing Macs. A press from one Mac alone belongs to that Mac, even if a distant Mac has an older pointer claim. Independent keyboards and Macs in different places use this same rule.

@@ -557,6 +557,12 @@ final class CoreHost {
         case .cancelReleaseGrace(let sessionId):
             releaseGraceTasks[sessionId]?.cancel()
             releaseGraceTasks[sessionId] = nil
+        case .scheduleRecordingReconnectExpiry(let sessionId, let edgeId, let generation):
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(EdgeProtocol.recordingReconnectGrace))
+                guard !Task.isCancelled else { return }
+                self?.apply(.recordingReconnectExpired(sessionId, edgeId, generation))
+            }
         case .recordHistory(let sessionId, let text, let durationSeconds, let inferenceMs, let destination, let initiator):
             // Awaited: later effects in this same batch (the `idle` sends
             // that follow a successful insert) must not go out until the

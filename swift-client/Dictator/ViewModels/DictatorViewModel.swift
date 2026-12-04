@@ -213,6 +213,12 @@ final class DictatorViewModel {
                 }
             }
         )
+        runtime.onRecordingReconnectExpired = { [weak self] in
+            guard let self, !self.isEdgeConnected else { return }
+            self.edgeRuntime.isMainMacLive = nil
+            self.edgeRuntime.onMainMacUnreachable = nil
+            self.attachLocalEdgeIfNeeded()
+        }
         let workspace = WorkspaceLaunchController.shared
         workspace.fleet = self
         workspace.macName = { [weak runtime] in runtime?.edgeName ?? Host.current().localizedName ?? "This Mac" }
@@ -989,13 +995,17 @@ final class DictatorViewModel {
             expectedCoreId: expectedCoreId, credentialAddress: address
         )
         connection.onConnected = { [weak self, weak connection] coreId, _ in
-            Task { @MainActor in
+            // CoreConnection invokes this callback on the main queue. Keep
+            // handshake/drop handling ordered with the session frames.
+            MainActor.assumeIsolated {
                 guard let self, let connection, self.isCurrent(connection, generation: generation) else { return }
                 self.edgeDidConnect(connection, coreId: coreId, address: address, generation: generation)
             }
         }
         connection.onDisconnected = { [weak self, weak connection] reason in
-            Task { @MainActor in
+            // CoreConnection invokes this callback on the main queue. Keep
+            // handshake/drop handling ordered with the session frames.
+            MainActor.assumeIsolated {
                 guard let self, let connection, self.isCurrent(connection, generation: generation) else { return }
                 self.edgeDidDisconnect(connection, reason: reason)
             }
@@ -1048,6 +1058,10 @@ final class DictatorViewModel {
         // this Edge might have missed (disconnected right after
         // handing off the audio, before the idle broadcast landed).
         edgeRuntime.queryOutcomesForUploadedCheckpoints()
+        if edgeRuntime.reconnectingSession != nil {
+            // A matching broker state fences any deferred stop or cancel.
+            return
+        }
         // A fresh `welcome` means the Core sent no
         // session state (it only broadcasts state to edges already
         // known to a session) — but that's only actually stale if
@@ -1116,6 +1130,11 @@ final class DictatorViewModel {
                 ? .unreachable(Self.coreIdentityChangedMessage)
                 : .unreachable(reason)
         }
+        settingsMirror.stop()
+        syncEngine.detach()
+        SyncDiagnostics.log("edge: disconnected (\(reason ?? "no reason"))")
+        if !isLocalEdgeAttached, !connection.requiresPairing, ProtocolMismatch(reason: reason) == nil,
+           reason != "core identity changed", edgeRuntime.waitForRecordingReconnect() { return }
         // Reset before re-attaching the local edge — no
         // idle-deferral needed for this path, since the transport
         // that a live session depended on is already gone.
@@ -1131,9 +1150,6 @@ final class DictatorViewModel {
         // A press the main Mac never answered is replayed here (or
         // reported), now that this Mac's own broker is attached.
         edgeRuntime.resolvePendingStartAfterDisconnect()
-        settingsMirror.stop()
-        syncEngine.detach()
-        SyncDiagnostics.log("edge: disconnected (\(reason ?? "no reason"))")
     }
 
     /// Only a Tailscale-reachable address is accepted for an Edge's Core —

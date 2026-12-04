@@ -26,6 +26,23 @@ final class EdgeRuntimeTests: XCTestCase {
         SessionStateUpdate(sessionId: sessionId, state: .recording, initiator: initiator, micOwner: micOwner, target: target, outcome: nil)
     }
 
+    func testReleaseWhileDisconnectedWaitsForTheSameSessionBeforeReplaying() async {
+        let (runtime, sent) = chordRuntime()
+        defer { runtime.resetSession(reason: "test cleanup") }
+        var update = recordingState()
+        update.recordingReconnectSupported = true
+        runtime.handle(.sessionState(update))
+        XCTAssertTrue(runtime.waitForRecordingReconnect())
+        runtime.hotkeyService.onStop?(.key)
+        await Task.yield()
+        XCTAssertEqual(sent(), [])
+        XCTAssertEqual(runtime.reconnectingSession, "s1")
+
+        runtime.handle(.sessionState(update))
+        XCTAssertNil(runtime.reconnectingSession)
+        XCTAssertEqual(sent(), [.hotkeyUp(reason: .key)])
+    }
+
     func testNoMicDecodesAnotherMacAlertAndKeepsLegacyFallback() {
         let runtime = makeRuntime()
         let alert = DictationAlert.microphoneOnAnotherMac()

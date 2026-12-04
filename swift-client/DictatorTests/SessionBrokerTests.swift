@@ -18,6 +18,59 @@ final class SessionBrokerTests: XCTestCase {
         broker = SessionBroker(coreId: "core-1", clock: { self.now }, makeSessionID: { "s1" })
     }
 
+    func testRecordingSurvivesBriefSameMacDisconnectAndOldDeadline() {
+        var capable = macbookCaps
+        capable.supportsRecordingReconnect = true
+        connect("macbook", caps: capable)
+        msg(.hotkeyDown, from: "macbook")
+        XCTAssertEqual(broker.apply(.edgeDisconnected("macbook")), [.scheduleRecordingReconnectExpiry("s1", "macbook", 1)])
+        XCTAssertEqual(broker.session?.phase, .recording)
+
+        let rejoin = connect("macbook", caps: capable)
+        XCTAssertTrue(rejoin.contains(.send("macbook", .captureStart(sessionId: "s1"))))
+        XCTAssertTrue(broker.apply(.recordingReconnectExpired("s1", "macbook", 1)).isEmpty)
+        msg(.hotkeyUp(reason: .key), from: "macbook")
+        XCTAssertTrue(broker.apply(.releaseGraceFired("s1")).contains(.send("macbook", .captureStop(sessionId: "s1"))))
+    }
+
+    func testSplitMacRecordingExpiresIfInitiatorDoesNotReturn() {
+        var microphone = macbookCaps
+        microphone.supportsRecordingReconnect = true
+        var keyboard = miniCaps
+        keyboard.supportsRecordingReconnect = true
+        connect("mini", caps: keyboard)
+        connect("macbook", caps: microphone)
+        broker.apply(.micOwnerChanged("macbook"))
+        msg(.hotkeyDown, from: "mini")
+        XCTAssertEqual(broker.apply(.edgeDisconnected("mini")), [.scheduleRecordingReconnectExpiry("s1", "mini", 1)])
+        XCTAssertEqual(broker.session?.phase, .recording)
+        let expired = broker.apply(.recordingReconnectExpired("s1", "mini", 1))
+        XCTAssertTrue(expired.contains(.send("macbook", .captureCancel(sessionId: "s1"))))
+        XCTAssertNil(broker.session)
+    }
+
+    func testSplitMacUploadReplaysOnceWhenMicrophoneReturns() {
+        var microphone = macbookCaps
+        microphone.supportsRecordingReconnect = true
+        var keyboard = miniCaps
+        keyboard.supportsRecordingReconnect = true
+        connect("mini", caps: keyboard)
+        connect("macbook", caps: microphone)
+        broker.apply(.micOwnerChanged("macbook"))
+        msg(.hotkeyDown, from: "mini")
+        XCTAssertEqual(broker.apply(.edgeDisconnected("macbook")), [.scheduleRecordingReconnectExpiry("s1", "macbook", 1)])
+        msg(.hotkeyUp(reason: .key), from: "mini")
+        broker.apply(.releaseGraceFired("s1"))
+        XCTAssertTrue(connect("macbook", caps: microphone).contains(.send("macbook", .captureStop(sessionId: "s1"))))
+
+        let audio = Data(repeating: 0, count: 6_400)
+        let header = AudioTakeHeader(sessionId: "s1", sampleRate: 16_000, frameCount: 1_600, durationSeconds: 0.1, byteCount: audio.count)
+        msg(.audioTake(header), from: "macbook")
+        XCTAssertTrue(broker.apply(.audio(audio, from: "macbook")).contains(.transcribe("s1", header, audio)))
+        msg(.audioTake(header), from: "macbook")
+        XCTAssertFalse(broker.apply(.audio(audio, from: "macbook")).contains(.transcribe("s1", header, audio)))
+    }
+
     // MARK: - Helpers
 
     @discardableResult
