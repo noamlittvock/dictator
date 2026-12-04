@@ -23,6 +23,7 @@ enum BrokerInput: Equatable {
     case pressSettled(PressID)
     case edgeConnected(BrokerEdgeInfo)
     case edgeDisconnected(EdgeID)
+    case recordingReconnectExpired(SessionID, EdgeID, Int)
     /// `hello`/`ping` never reach the broker in practice (the transport layer
     /// answers them); if one does, it's a no-op here rather than an error.
     case message(EdgeMessage, from: EdgeID)
@@ -65,6 +66,7 @@ enum BrokerEffect: Equatable {
     /// that the other Mac never released at all.
     case scheduleReleaseGrace(SessionID, TimeInterval)
     case cancelReleaseGrace(SessionID)
+    case scheduleRecordingReconnectExpiry(SessionID, EdgeID, Int)
     case recordHistory(sessionId: SessionID, text: String, durationSeconds: Double, inferenceMs: Int?, destination: InsertDestination?, initiator: EdgeID)
     case log(String)
 }
@@ -120,6 +122,8 @@ final class SessionBroker {
         var handsFree = false
         /// Capture stopped at the time limit; audio still follows the normal path.
         var recordingLimitReached = false
+        var supportsRecordingReconnect = false
+        var waitingForReconnect: [EdgeID: Int] = [:]
         /// `clock()` when the time limit will stop this recording; set once
         /// the countdown has started, so a Mac that becomes the target
         /// mid-countdown can be told how long is left.
@@ -221,6 +225,7 @@ final class SessionBroker {
     static let busyNoticeInterval: TimeInterval = 2
     private var nextPressID: PressID = 0
     private var pendingPress: PendingPress?
+    private var nextReconnectGeneration = 0
     private var busyNotices: [EdgeID: TimeInterval] = [:]
 
     var session: SessionSnapshot? {
@@ -254,6 +259,12 @@ final class SessionBroker {
             return handleEdgeConnected(info)
         case .edgeDisconnected(let id):
             return handleEdgeDisconnected(id)
+        case .recordingReconnectExpired(let sessionId, let id, let generation):
+            guard var session = current, session.id == sessionId,
+                  session.waitingForReconnect[id] == generation, edges[id] == nil else { return [] }
+            session.waitingForReconnect.removeValue(forKey: id)
+            current = session
+            return handleEdgeDisconnected(id, allowResume: false)
         case .message(let message, from: let from):
             return handleMessage(message, from: from)
         case .audio(let data, from: let from):
@@ -279,11 +290,20 @@ final class SessionBroker {
         // A reconnecting edge (or one that just joined mid-session) needs to
         // be brought up to date immediately — it won't see the broadcast
         // that started the session.
-        guard let current else { return [] }
-        return [.send(info.id, .sessionState(sessionStateUpdate(for: current, outcome: nil)))]
+        guard var session = current else { return [] }
+        session.waitingForReconnect.removeValue(forKey: info.id)
+        current = session
+        var effects: [BrokerEffect] = [.send(info.id, .sessionState(sessionStateUpdate(for: session, outcome: nil)))]
+        // A new process can reconnect with the same Edge ID. Replaying
+        // capture.start could replace its existing recovery checkpoint.
+        if session.supportsRecordingReconnect, info.id == session.micOwner,
+           session.phase == .processing, !session.transcribeEmitted {
+            effects.append(.send(info.id, .captureStop(sessionId: session.id)))
+        }
+        return effects
     }
 
-    private func handleEdgeDisconnected(_ id: EdgeID) -> [BrokerEffect] {
+    private func handleEdgeDisconnected(_ id: EdgeID, allowResume: Bool = true) -> [BrokerEffect] {
         edges.removeValue(forKey: id)
         focusClaims.remove(edge: id)
         busyNotices[id] = nil
@@ -297,6 +317,20 @@ final class SessionBroker {
             pendingPress = pending
         }
         guard let s = current else { return [] }
+
+        let canResume = (s.phase == .recording && (id == s.initiator || id == s.micOwner))
+            || (s.phase == .processing && id == s.micOwner && !s.transcribeEmitted)
+        if allowResume, s.supportsRecordingReconnect, canResume {
+            guard s.waitingForReconnect[id] == nil else { return [] }
+            nextReconnectGeneration += 1
+            var next = s
+            next.waitingForReconnect[id] = nextReconnectGeneration
+            // A partial header from the previous socket cannot frame audio
+            // arriving on the replacement socket.
+            if id == s.micOwner { next.pendingAudioHeader = nil }
+            current = next
+            return [.scheduleRecordingReconnectExpiry(s.id, id, nextReconnectGeneration)]
+        }
 
         switch s.phase {
         case .recording:
@@ -462,6 +496,8 @@ final class SessionBroker {
         s.heldEdges = handsFree ? [] : pressers
         s.handsFree = handsFree
         s.startedAt = clock()
+        s.supportsRecordingReconnect = edges[initiator]?.caps.supportsRecordingReconnect == true
+            && edges[m]?.caps.supportsRecordingReconnect == true
         s.voiceCommandMode = voiceCommandMode
         s.commandApps = commandApps
         current = s
@@ -918,7 +954,8 @@ final class SessionBroker {
     // MARK: - Broadcast helpers
 
     private func sessionStateUpdate(for s: Session, outcome: SessionOutcome?) -> SessionStateUpdate {
-        SessionStateUpdate(sessionId: s.id, state: s.phase, initiator: s.initiator, micOwner: s.micOwner, target: s.target, outcome: outcome, voiceCommandMode: s.voiceCommandMode ? true : nil, recordingLimitReached: s.recordingLimitReached ? true : nil)
+        SessionStateUpdate(sessionId: s.id, state: s.phase, initiator: s.initiator, micOwner: s.micOwner, target: s.target, outcome: outcome, voiceCommandMode: s.voiceCommandMode ? true : nil, recordingLimitReached: s.recordingLimitReached ? true : nil,
+                           recordingReconnectSupported: s.supportsRecordingReconnect ? true : nil)
     }
 
     /// Sorted by id so tests (and any host) see a deterministic fan-out order.

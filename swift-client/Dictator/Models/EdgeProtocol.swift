@@ -33,6 +33,7 @@ enum EdgeProtocol {
     /// to sleep or lost its network never lingers as a "connected" ghost
     /// (and its reconnect is never confused with a duplicate).
     static let edgeIdleTimeout: TimeInterval = 30
+    static let recordingReconnectGrace: TimeInterval = 6
     /// Longest hold before the Core force-stops capture (the server rejects
     /// longer audio anyway).
     static let maxSessionDuration: TimeInterval = 120
@@ -64,6 +65,7 @@ struct EdgeCapabilities: Codable, Equatable {
     var appleSpeech: Bool? = nil
     /// Actual local login registration; nil for older peers.
     var startup: StartupReport? = nil
+    var supportsRecordingReconnect: Bool? = nil
 }
 
 /// A recording the Core asks another Mac to turn into text with one of
@@ -200,9 +202,11 @@ struct SessionStateUpdate: Codable, Equatable {
     /// Capture reached its time limit; transcription and insertion continue.
     /// Missing on older peers. The initiator shows one notice per session.
     var recordingLimitReached: Bool? = nil
+    /// Present only when both the recording and initiating Macs can resume.
+    var recordingReconnectSupported: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, state, initiator, micOwner, target, outcome, recordingLimitReached
+        case sessionId, state, initiator, micOwner, target, outcome, recordingLimitReached, recordingReconnectSupported
         case voiceCommandMode = "shortcutMode"
     }
 

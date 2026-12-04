@@ -329,6 +329,12 @@ final class EdgeRuntime {
         // the local edge is attached (`resolvePendingStartAfterDisconnect`);
         // any other reset ends it.
         if !connectionLost { clearPendingStart() }
+        reconnectDeadline?.cancel()
+        reconnectDeadline = nil
+        reconnectingSession = nil
+        stopIntent = nil
+        resumableAudio = nil
+        localCaptureStartedAt = nil
         replayedGestureHandsFree = nil
         pendingFallbackAlert = nil
         // Session participation determines recovery guidance. The initiator
@@ -375,7 +381,8 @@ final class EdgeRuntime {
             localModels: localModels,
             speechModels: speechModels,
             appleSpeech: LocalSpeechService.appleAvailable,
-            startup: StartupController.currentReport
+            startup: StartupController.currentReport,
+            supportsRecordingReconnect: true
         )
     }
 
@@ -459,6 +466,69 @@ final class EdgeRuntime {
         return .release
     }
 
+    private var reconnectDeadline: Task<Void, Never>?
+    private var localCaptureStartedAt: Date?
+    private(set) var reconnectingSession: SessionID?
+    private var stopIntent: (id: SessionID, message: EdgeMessage)?
+    private var resumableAudio: (id: SessionID, audio: CapturedAudio)?
+    var onRecordingReconnectExpired: (() -> Void)?
+
+    /// Keeps a negotiated recording alive while a replacement socket
+    /// authenticates. The original broker and session still own it.
+    @discardableResult
+    func waitForRecordingReconnect() -> Bool {
+        guard let update = lastSessionState, update.recordingReconnectSupported == true,
+              (phase == .recording && (isInitiator || isMicOwner))
+                || (phase == .processing && isMicOwner && (captureOwner == .dictation(update.sessionId) || resumableAudio?.id == update.sessionId))
+        else { return false }
+        if reconnectingSession == update.sessionId { return true }
+        reconnectingSession = update.sessionId
+        if stopIntent?.id == update.sessionId { finishLocalCaptureForReconnect() }
+        refreshCancelEligible()
+        let id = update.sessionId
+        let elapsed = localCaptureStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+        let grace = min(EdgeProtocol.recordingReconnectGrace, max(0, EdgeProtocol.maxSessionDuration - elapsed))
+        reconnectDeadline = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(grace))
+            guard !Task.isCancelled else { return }
+            self?.recordingReconnectExpired(id)
+        }
+        return true
+    }
+
+    func recordingReconnectExpired(_ id: SessionID) {
+        guard reconnectingSession == id else { return }
+        resetSession(reason: "main Mac did not resume the recording", connectionLost: true)
+        onRecordingReconnectExpired?()
+    }
+
+    private func finishLocalCaptureForReconnect() {
+        guard let id = reconnectingSession, captureOwner == .dictation(id) else { return }
+        if stopIntent?.message == .hotkeyCancel {
+            audioService.cancelCapture()
+            captureOwner = nil
+            resumableAudio = (id, CapturedAudio(data: Data(), durationSeconds: 0,
+                sampleRate: Int(AudioCaptureService.targetSampleRate), frameCount: 0))
+        } else if audioService.isCaptureActive {
+            let audio = audioService.stopCapture() ?? CapturedAudio(
+                data: Data(), durationSeconds: 0, sampleRate: Int(AudioCaptureService.targetSampleRate), frameCount: 0
+            )
+            resumableAudio = (id, audio)
+            captureOwner = nil
+        }
+    }
+
+    private func sendRecordingControl(_ message: EdgeMessage) {
+        if phase == .recording, isInitiator, let id = lastSessionState?.sessionId {
+            if stopIntent?.message != .hotkeyCancel { stopIntent = (id, message) }
+        }
+        if reconnectingSession != nil {
+            finishLocalCaptureForReconnect()
+            return
+        }
+        send?(message)
+    }
+
     func wireHotkey() {
         hotkeyService.onStart = { [weak self] in
             Task { @MainActor in
@@ -477,7 +547,7 @@ final class EdgeRuntime {
                 // nothing — the Core only stops the session on the next
                 // `hotkeyToggle`, so there's nothing to send here.
                 self.pendingStart?.release()
-                self.send?(.hotkeyUp(reason: reason))
+                self.sendRecordingControl(.hotkeyUp(reason: reason))
             }
         }
         hotkeyService.onCancel = { [weak self] in
@@ -486,7 +556,7 @@ final class EdgeRuntime {
                 // Esc during the wait for the main Mac: the user called it off,
                 // so nothing is recorded here later and no notice is shown.
                 self.pendingStart?.cancel()
-                self.send?(.hotkeyCancel)
+                self.sendRecordingControl(.hotkeyCancel)
             }
         }
         hotkeyService.onCharacterChord = { [weak self] in
@@ -507,9 +577,9 @@ final class EdgeRuntime {
                 )
                 switch action {
                 case .cancel:
-                    self.send?(.hotkeyCancel)
+                    self.sendRecordingControl(.hotkeyCancel)
                 case .release:
-                    self.send?(.hotkeyUp(reason: .key))
+                    self.sendRecordingControl(.hotkeyUp(reason: .key))
                 case .nothing:
                     break
                 }
@@ -578,6 +648,11 @@ final class EdgeRuntime {
             alerts.show(DictationAlert(title: "Another recording is in progress", detail: Self.microphoneBusyMessage))
             return
         }
+        if phase == .recording, isInitiator, message == .hotkeyToggle {
+            sendRecordingControl(message)
+            return
+        }
+        if reconnectingSession != nil { return }
         // A second hands-free tap while the first is unanswered means "stop".
         // Settled first: the link may have gone quiet between the two taps,
         // and that must not turn the stop into a new recording.
@@ -615,7 +690,7 @@ final class EdgeRuntime {
     /// Esc is live while a press is waiting for the main Mac (even after a
     /// hands-free tap has been released) and while a session is processing.
     private func refreshCancelEligible() {
-        hotkeyService.cancelEligible = pendingStart != nil || phase == .processing
+        hotkeyService.cancelEligible = pendingStart != nil || phase == .processing || reconnectingSession != nil
     }
 
     /// Whether a message from the main Mac drives a dictation session on this
@@ -689,7 +764,7 @@ final class EdgeRuntime {
     /// The recording couldn't be handed to the main Mac. It stays on this
     /// Mac and can be turned into text from History & Privacy.
     func remoteAudioSendFailed() {
-        alerts.show(Self.recordingKeptHereAlert)
+        if reconnectingSession == nil { alerts.show(Self.recordingKeptHereAlert) }
     }
 
     private func fallBackToThisMac(_ message: EdgeMessage, keyAlreadyReleased: Bool = false, voiceCommand: Bool = false, commandAppBundleID: String? = nil) {
@@ -805,12 +880,14 @@ final class EdgeRuntime {
         case .config(let handsFree):
             self.handsFree = handsFree
         case .captureStart(let sessionId):
-            if captureOwner == .dictation(sessionId) { break } // replay must not reset the take
+            // A replay can follow a key release on a disconnected Mac.
+            if captureOwner == .dictation(sessionId) || resumableAudio?.id == sessionId { break }
             guard captureOwner == nil, !audioService.isCaptureActive else {
                 send?(.captureFailed(sessionId: sessionId, message: Self.microphoneBusyMessage))
                 break
             }
             captureOwner = .dictation(sessionId)
+            localCaptureStartedAt = Date()
             audioService.startCapture(sessionId: sessionId, edgeName: edgeName)
             if isInitiator {
                 SoundService.playStart()
@@ -965,14 +1042,15 @@ final class EdgeRuntime {
     }
 
     private func handleCaptureStop(sessionId: SessionID) {
-        guard captureOwner == .dictation(sessionId) else {
+        let cached = resumableAudio.flatMap { $0.id == sessionId ? $0.audio : nil }
+        guard captureOwner == .dictation(sessionId) || cached != nil else {
             send?(.captureFailed(sessionId: sessionId, message: "This Mac wasn’t recording that dictation. Please try again."))
             return
         }
         captureOwner = nil
         releaseTimes = releaseTimes.filter { Date().timeIntervalSince($0.value) < 600 }
         releaseTimes[sessionId] = Date()
-        guard let captured = audioService.stopCapture() else {
+        guard let captured = cached ?? audioService.stopCapture() else {
             // Mirrors today's single-machine "stopCapture returned nil" path:
             // an empty take the broker turns into `.cancelled(.noAudio)`.
             NSLog("[Dictation] stopCapture returned nil — no audio buffers received (mic permission?)")
@@ -988,6 +1066,7 @@ final class EdgeRuntime {
             )
             return
         }
+        if lastSessionState?.recordingReconnectSupported == true { resumableAudio = (sessionId, captured) }
         let header = AudioTakeHeader(
             sessionId: sessionId,
             sampleRate: captured.sampleRate,
@@ -1237,6 +1316,29 @@ final class EdgeRuntime {
     private var recordingLimitNoticeSession: SessionID?
 
     private func handleSessionState(_ update: SessionStateUpdate) {
+        var deferredControl: EdgeMessage?
+        if let id = reconnectingSession {
+            if update.sessionId == id {
+                reconnectDeadline?.cancel()
+                reconnectDeadline = nil
+                reconnectingSession = nil
+                if update.state == .recording, stopIntent?.id == id {
+                    deferredControl = stopIntent?.message
+                }
+            } else {
+                recordingReconnectExpired(id)
+            }
+        }
+        if update.state == .idle || update.state == .inserting {
+            localCaptureStartedAt = nil
+            if resumableAudio?.id == update.sessionId { resumableAudio = nil }
+            if stopIntent?.id == update.sessionId { stopIntent = nil }
+            if update.state == .idle, captureOwner == .dictation(update.sessionId) {
+                // A remote deadline can expire while capture.cancel is unreachable.
+                audioService.abandonCapture()
+                captureOwner = nil
+            }
+        }
         if countdownTask != nil, update.state != .recording || update.sessionId != countdownSessionId {
             stopCountdown()
         }
@@ -1287,6 +1389,7 @@ final class EdgeRuntime {
         if update.state == .recording, isInitiator {
             if let notice = pendingFallbackAlert { alerts.show(notice) } else { alerts.hide() }
         }
+        if let deferredControl { send?(deferredControl) }
         guard isTarget else { return }
         switch update.state {
         case .recording:
