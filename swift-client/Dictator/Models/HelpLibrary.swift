@@ -336,6 +336,10 @@ enum HelpLibrary {
             HelpTopic(id: "faq-mic", tab: .faq, title: "Why does macOS show the microphone in use?", blocks: [
                 .text("The audio engine stays ready for your key. Idle audio is never saved or sent."),
             ]),
+            HelpTopic(id: "faq-input-channel", tab: .faq, title: "Why does Dictator hear audio from my Mac?", scene: .keys, blocks: [
+                .text("Auto skips inputs labeled as loopback."),
+                .text("Choose a microphone input in Settings › General. Dictator remembers it on this Mac."),
+            ], link: .settings(.general)),
             HelpTopic(id: "faq-saved", tab: .faq, title: "What does Dictator save, and where?", scene: .privacy, blocks: [
                 .text("Your dictations, on your own Macs. Typing, only in apps you choose."),
             ], link: .settings(.history)),

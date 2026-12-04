@@ -188,8 +188,8 @@ final class EdgeRuntime {
     /// this Mac's microphone.
     func beginTeachRecording() -> Bool {
         guard phase == .idle, pendingStart == nil, captureOwner == nil, !audioService.isCaptureActive else { return false }
+        guard audioService.startCapture(preferredChannels: AppSettings.shared.microphoneChannels) else { return false }
         captureOwner = .teach
-        audioService.startCapture()
         notifyCapabilitiesChangedIfNeeded()
         return true
     }
@@ -810,8 +810,12 @@ final class EdgeRuntime {
                 send?(.captureFailed(sessionId: sessionId, message: Self.microphoneBusyMessage))
                 break
             }
+            guard audioService.startCapture(sessionId: sessionId, edgeName: edgeName,
+                                            preferredChannels: AppSettings.shared.microphoneChannels) else {
+                send?(.captureFailed(sessionId: sessionId, message: "Choose an available input in Settings › General on the Mac that records."))
+                break
+            }
             captureOwner = .dictation(sessionId)
-            audioService.startCapture(sessionId: sessionId, edgeName: edgeName)
             if isInitiator {
                 SoundService.playStart()
             }

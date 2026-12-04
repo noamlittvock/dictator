@@ -325,6 +325,11 @@ final class AppSettings {
         didSet { Self.defaults.set(audioInputDeviceUID, forKey: "audioInputDeviceUID") }
     }
 
+    /// One-based Core Audio input numbers, keyed by device UID on this Mac.
+    var microphoneChannels: [String: Int] {
+        didSet { Self.defaults.set(microphoneChannels, forKey: "microphoneChannels") }
+    }
+
     /// Learns names from the user’s corrections to dictated text. On by
     /// default; mirrored to connected Macs.
     var learnFromCorrections: Bool {
@@ -536,6 +541,7 @@ final class AppSettings {
         customCommandKeys = KeyCombo(stored: d.array(forKey: "commandKeys"))
         hotkeyHandsFree = d.bool(forKey: "hotkeyHandsFree")
         audioInputDeviceUID = d.string(forKey: "audioInputDeviceUID") ?? ""
+        microphoneChannels = (d.dictionary(forKey: "microphoneChannels") as? [String: Int] ?? [:]).filter { $0.value > 0 }
         // `object(forKey:)` distinguishes "never set" (→ on) from an
         // explicit false. Before this default, a Core whose owner never
         // opened the History tab silently dropped every dictation.
