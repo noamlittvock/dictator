@@ -27,7 +27,11 @@ final class SessionBrokerTests: XCTestCase {
         XCTAssertEqual(broker.session?.phase, .recording)
 
         let rejoin = connect("macbook", caps: capable)
-        XCTAssertTrue(rejoin.contains(.send("macbook", .captureStart(sessionId: "s1"))))
+        XCTAssertFalse(rejoin.contains(.send("macbook", .captureStart(sessionId: "s1"))))
+        let resumed = SessionStateUpdate(sessionId: "s1", state: .recording, initiator: "macbook",
+                                         micOwner: "macbook", target: "macbook", outcome: nil,
+                                         recordingReconnectSupported: true)
+        XCTAssertTrue(rejoin.contains(.send("macbook", .sessionState(resumed))))
         XCTAssertTrue(broker.apply(.recordingReconnectExpired("s1", "macbook", 1)).isEmpty)
         msg(.hotkeyUp(reason: .key), from: "macbook")
         XCTAssertTrue(broker.apply(.releaseGraceFired("s1")).contains(.send("macbook", .captureStop(sessionId: "s1"))))

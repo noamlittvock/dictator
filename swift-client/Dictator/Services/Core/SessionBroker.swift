@@ -294,12 +294,11 @@ final class SessionBroker {
         session.waitingForReconnect.removeValue(forKey: info.id)
         current = session
         var effects: [BrokerEffect] = [.send(info.id, .sessionState(sessionStateUpdate(for: session, outcome: nil)))]
-        if session.supportsRecordingReconnect, info.id == session.micOwner, !session.transcribeEmitted {
-            if session.phase == .recording {
-                effects.append(.send(info.id, .captureStart(sessionId: session.id)))
-            } else if session.phase == .processing {
-                effects.append(.send(info.id, .captureStop(sessionId: session.id)))
-            }
+        // A new process can reconnect with the same Edge ID. Replaying
+        // capture.start could replace its existing recovery checkpoint.
+        if session.supportsRecordingReconnect, info.id == session.micOwner,
+           session.phase == .processing, !session.transcribeEmitted {
+            effects.append(.send(info.id, .captureStop(sessionId: session.id)))
         }
         return effects
     }
