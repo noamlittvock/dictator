@@ -337,7 +337,8 @@ enum HelpLibrary {
                 .text("The audio engine stays ready for your key. Idle audio is never saved or sent."),
             ]),
             HelpTopic(id: "faq-input-channel", tab: .faq, title: "Why does Dictator hear audio from my Mac?", scene: .keys, blocks: [
-                .text("In Settings › General, Auto skips inputs labeled as loopback. With a multi-input interface, choose the input your microphone is plugged into. Dictator remembers that choice on this Mac."),
+                .text("Auto skips inputs labeled as loopback."),
+                .text("Choose a microphone input in Settings › General. Dictator remembers it on this Mac."),
             ], link: .settings(.general)),
             HelpTopic(id: "faq-saved", tab: .faq, title: "What does Dictator save, and where?", scene: .privacy, blocks: [
                 .text("Your dictations, on your own Macs. Typing, only in apps you choose."),
