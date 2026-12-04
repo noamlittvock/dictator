@@ -51,6 +51,7 @@ struct CheckpointMetadata: Codable, Equatable {
     var status: CheckpointStatus
     /// Set only when `status == .failed` — surfaced by the recovery UI.
     var errorMessage: String?
+    var interruptions: Int? = nil
 
     init(
         takeId: String, sessionId: SessionID, sampleRate: Int, startedAt: Date = Date(),
@@ -212,6 +213,25 @@ final class RecordingCheckpointStore {
         enforceSizeCap()
     }
 
+    /// Writes a fresh canonical file after its old parts have been moved
+    /// aside. The caller removes those parts after both writes succeed.
+    func saveJoinedEdgeTake(id: String, sessionId: SessionID, edgeName: String,
+                            sampleRate: Int, data: Data, interruptions: Int) -> Bool {
+        guard Self.isValidTakeId(id), !fileManager.fileExists(atPath: pcmURL(id).path),
+              !fileManager.fileExists(atPath: jsonURL(id).path) else { return false }
+        var metadata = CheckpointMetadata(takeId: id, sessionId: sessionId, sampleRate: sampleRate,
+                                          edgeName: edgeName, status: .uploaded)
+        metadata.interruptions = interruptions
+        do {
+            try data.write(to: pcmURL(id), options: .atomic)
+            try Self.encoder.encode(metadata).write(to: jsonURL(id), options: .atomic)
+            return true
+        } catch {
+            NSLog("[Checkpoint] could not save joined take %@: %@", id, error.localizedDescription)
+            return false
+        }
+    }
+
     // MARK: - Status / lifecycle
 
     func markStatus(_ takeId: String, status: CheckpointStatus, errorMessage: String? = nil) {
@@ -266,6 +286,16 @@ final class RecordingCheckpointStore {
     func delete(_ takeId: String) {
         if let sessionId = readMetadata(takeId)?.sessionId,
            takeId == Self.edgeTakeId(sessionId) || takeId == Self.coreTakeId(sessionId) {
+            let edgeId = Self.edgeTakeId(sessionId)
+            if (readMetadata(edgeId)?.interruptions ?? 0) > 0 {
+                let prefix = edgeId + "-seg"
+                let files = (try? fileManager.contentsOfDirectory(atPath: directory.path)) ?? []
+                for name in files where name.hasPrefix(prefix) && name.hasSuffix(".json") {
+                    let id = String(name.dropLast(5))
+                    guard Int(id.dropFirst(prefix.count)) != nil, readMetadata(id)?.sessionId == sessionId else { continue }
+                    deleteLeavingSibling(id)
+                }
+            }
             let sibling = takeId.hasPrefix("core-") ? Self.edgeTakeId(sessionId) : Self.coreTakeId(sessionId)
             try? fileManager.removeItem(at: pcmURL(sibling))
             try? fileManager.removeItem(at: jsonURL(sibling))
@@ -337,7 +367,14 @@ final class RecordingCheckpointStore {
                 bySession[take.metadata.sessionId] = take
             }
         }
-        return (Array(bySession.values) + others).sorted { $0.metadata.startedAt > $1.metadata.startedAt }
+        let joined = Set(all.filter {
+            ($0.metadata.interruptions ?? 0) > 0 && $0.durationSeconds > 0
+        }.map { $0.metadata.sessionId })
+        let distinct = others.filter { take in
+            let edgePrefix = Self.edgeTakeId(take.metadata.sessionId) + "-seg"
+            return !joined.contains(take.metadata.sessionId) || !take.id.hasPrefix(edgePrefix)
+        }
+        return (Array(bySession.values) + distinct).sorted { $0.metadata.startedAt > $1.metadata.startedAt }
     }
 
     /// Deletes any take started more than `days` ago (default 14), run once

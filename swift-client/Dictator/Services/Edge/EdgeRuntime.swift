@@ -997,7 +997,8 @@ final class EdgeRuntime {
             sampleRate: captured.sampleRate,
             frameCount: captured.frameCount,
             durationSeconds: captured.durationSeconds,
-            byteCount: captured.data.count
+            byteCount: captured.data.count,
+            audioHadGap: captured.interruptions > 0 ? true : nil
         )
         sendAudio?(header, captured.data)
     }
@@ -1239,6 +1240,7 @@ final class EdgeRuntime {
     }
 
     private var recordingLimitNoticeSession: SessionID?
+    private var audioGapNoticeSession: SessionID?
 
     private func handleSessionState(_ update: SessionStateUpdate) {
         if countdownTask != nil, update.state != .recording || update.sessionId != countdownSessionId {
@@ -1257,6 +1259,12 @@ final class EdgeRuntime {
            recordingLimitNoticeSession != update.sessionId {
             recordingLimitNoticeSession = update.sessionId
             alerts.show(.recordingLimitReached)
+        }
+        if isInitiator, update.audioHadGap == true, audioGapNoticeSession != update.sessionId {
+            audioGapNoticeSession = update.sessionId
+            alerts.show(DictationAlert(title: "Your microphone was interrupted",
+                                       detail: "Dictator kept the audio it received before and after the interruption.",
+                                       tone: .notice))
         }
         let wasTarget = isTarget
         isTarget = update.target == edgeId

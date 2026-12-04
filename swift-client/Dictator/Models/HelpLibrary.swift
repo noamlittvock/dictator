@@ -340,6 +340,10 @@ enum HelpLibrary {
                 .text("Auto skips inputs labeled as loopback."),
                 .text("Choose a microphone input in Settings › General. Dictator remembers it on this Mac."),
             ], link: .settings(.general)),
+            HelpTopic(id: "faq-audio-gap", tab: .faq, title: "What if my microphone cuts out?", scene: .keys, blocks: [
+                .text("Dictator keeps the audio it captured before and after the interruption."),
+                .text("A notice appears when there may be a gap."),
+            ], link: .settings(.general)),
             HelpTopic(id: "faq-saved", tab: .faq, title: "What does Dictator save, and where?", scene: .privacy, blocks: [
                 .text("Your dictations, on your own Macs. Typing, only in apps you choose."),
             ], link: .settings(.history)),
