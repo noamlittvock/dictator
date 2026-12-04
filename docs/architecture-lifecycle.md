@@ -18,6 +18,8 @@ An explicit --enable-login launch argument enables this installed app’s own re
 
 A saved recording holds the selected input, or a sum of eligible inputs in Auto. The input policy is set at the start of the take and excludes channels identified by Core Audio as loopback in Auto. A manual choice is stored per input device on that Mac. A retry levels it as live dictation is levelled (`AudioCaptureService.levelled`) before any speech source hears it.
 
+If Core Audio restarts while you dictate, Dictator keeps each part at its original sample rate and joins the available audio on release. A different input device cannot take over the current recording. The initiator sees a notice that audio may be missing during the interruption. The native-rate parts remain recoverable until the combined checkpoint is written.
+
 A retry on a connected Mac uses its speech sources in their configured order, then its main Mac if those fail, so it needs no speech server key while connected. `RecoverySpeechPlan.steps` adds that last step whatever the sources are.
 
 Quitting waits for a dictation to finish, for up to three minutes (`QuitGuard`). A main Mac's broker holds every Mac's session, so this covers a dictation on another Mac. It doesn't wait for a logout or shutdown. The installers quit Dictator with SIGTERM, which reaches the same check without Automation permission, and force it only after that wait.

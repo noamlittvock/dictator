@@ -184,6 +184,8 @@ struct AudioTakeHeader: Codable, Equatable {
     var durationSeconds: Double
     /// Byte length of the binary frame that follows (float32 LE PCM).
     var byteCount: Int
+    var audioHadGap: Bool? = nil
+
 }
 
 struct SessionStateUpdate: Codable, Equatable {
@@ -200,9 +202,10 @@ struct SessionStateUpdate: Codable, Equatable {
     /// Capture reached its time limit; transcription and insertion continue.
     /// Missing on older peers. The initiator shows one notice per session.
     var recordingLimitReached: Bool? = nil
+    var audioHadGap: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
-        case sessionId, state, initiator, micOwner, target, outcome, recordingLimitReached
+        case sessionId, state, initiator, micOwner, target, outcome, recordingLimitReached, audioHadGap
         case voiceCommandMode = "shortcutMode"
     }
 

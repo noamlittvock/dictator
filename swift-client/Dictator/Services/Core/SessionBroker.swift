@@ -120,6 +120,7 @@ final class SessionBroker {
         var handsFree = false
         /// Capture stopped at the time limit; audio still follows the normal path.
         var recordingLimitReached = false
+        var audioHadGap = false
         /// `clock()` when the time limit will stop this recording; set once
         /// the countdown has started, so a Mac that becomes the target
         /// mid-countdown can be told how long is left.
@@ -744,8 +745,12 @@ final class SessionBroker {
         next.pendingAudioHeader = nil
         next.transcribeEmitted = true
         next.audioDurationSeconds = header.durationSeconds
+        next.audioHadGap = header.audioHadGap == true
         current = next
-        return [.cancelWatchdog(s.id), .transcribe(s.id, header, data)]
+        let gapNotice = next.audioHadGap
+            ? [BrokerEffect.send(next.initiator, .sessionState(sessionStateUpdate(for: next, outcome: nil)))]
+            : []
+        return gapNotice + [.cancelWatchdog(s.id), .transcribe(s.id, header, data)]
     }
 
     // MARK: - Transcription result
@@ -918,7 +923,7 @@ final class SessionBroker {
     // MARK: - Broadcast helpers
 
     private func sessionStateUpdate(for s: Session, outcome: SessionOutcome?) -> SessionStateUpdate {
-        SessionStateUpdate(sessionId: s.id, state: s.phase, initiator: s.initiator, micOwner: s.micOwner, target: s.target, outcome: outcome, voiceCommandMode: s.voiceCommandMode ? true : nil, recordingLimitReached: s.recordingLimitReached ? true : nil)
+        SessionStateUpdate(sessionId: s.id, state: s.phase, initiator: s.initiator, micOwner: s.micOwner, target: s.target, outcome: outcome, voiceCommandMode: s.voiceCommandMode ? true : nil, recordingLimitReached: s.recordingLimitReached ? true : nil, audioHadGap: s.audioHadGap ? true : nil)
     }
 
     /// Sorted by id so tests (and any host) see a deterministic fan-out order.

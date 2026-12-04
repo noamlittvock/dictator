@@ -128,30 +128,46 @@ final class AudioCaptureServiceTests: XCTestCase {
         XCTAssertEqual(takes.first?.metadata.sampleRate, 48_000, "the interrupted segment keeps ITS OWN (pre-restart) rate")
     }
 
-    func testFailedRestartLeavesTheInterruptedSegmentRecoverableAndDoesNotDeleteItOnNoAudioCleanup() {
+    func testFailedRestartStillReturnsAudioFromBeforeTheInterruption() throws {
         let store = makeStore()
         let service = makeService(store: store, sampleRate: 48_000)
         service.startCapture(sessionId: "s1", edgeName: "MacBook")
-        let generation = service.beginHandlingAudioBuffer()!
-        service.finishHandlingAudioBuffer(makeBuffer(sampleRate: 48_000, frameCount: 200), generation: generation)
-        service.drainCheckpointQueueForTesting()
-
+        service.handleAudioBuffer(makeBuffer(sampleRate: 48_000, frameCount: 4_800))
         service.stopEngine(preserveCapture: true)
+
+        let captured = try XCTUnwrap(service.stopCapture())
         service.drainCheckpointQueueForTesting()
-        // The restart fails here (no device / permission lost) — production
-        // code simply never reaches `resumeCheckpointSegmentIfNeeded()` in
-        // that case, so this test doesn't call it either.
-
-        // `stopCapture()` sees empty RAM buffers (cleared by `stopEngine`)
-        // and returns nil — mirroring the broker's `.cancelled(.noAudio)`
-        // path, which deletes `edgeTakeId(sessionId)`.
-        let captured = service.stopCapture()
-        XCTAssertNil(captured)
-        store.delete(RecordingCheckpointStore.edgeTakeId("s1")) // what EdgeRuntime's cleanup would do
-
+        XCTAssertEqual(captured.frameCount, 1_600)
+        XCTAssertEqual(captured.interruptions, 1)
         let takes = store.listTakes()
-        XCTAssertEqual(takes.map(\.id), ["edge-s1-seg1"], "the interrupted segment survives a .noAudio cleanup of the plain take id")
-        XCTAssertEqual(takes.first?.metadata.status, .interrupted)
+        XCTAssertEqual(takes.map(\.id), ["edge-s1"])
+        XCTAssertEqual(takes.first?.metadata.interruptions, 1)
+    }
+
+    func testRestartAtAnotherRateJoinsBothPartsInOrderAndSavesOneCheckpoint() throws {
+        let store = makeStore()
+        let service = makeService(store: store, sampleRate: 48_000)
+        service.startCapture(sessionId: "s1", edgeName: "MacBook")
+        service.handleAudioBuffer(makeBuffer(sampleRate: 48_000, frameCount: 4_800, amplitude: 0.12))
+        service.stopEngine(preserveCapture: true)
+
+        // A stale tap in the gap must not enter either section.
+        service.handleAudioBuffer(makeBuffer(sampleRate: 48_000, frameCount: 4_800, amplitude: 0.9))
+        service.sampleRateOverrideForTesting = 44_100
+        service.resumeCheckpointSegmentIfNeeded()
+        service.handleAudioBuffer(makeBuffer(sampleRate: 44_100, frameCount: 4_410, amplitude: -0.12))
+
+        let captured = try XCTUnwrap(service.stopCapture())
+        service.drainCheckpointQueueForTesting()
+        XCTAssertEqual(captured.frameCount, 3_200)
+        XCTAssertEqual(captured.interruptions, 1)
+        let samples = captured.data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        XCTAssertGreaterThan(samples[800], 0)
+        XCTAssertLessThan(samples[2_400], 0)
+        let takes = store.listTakes()
+        XCTAssertEqual(takes.map(\.id), ["edge-s1"])
+        XCTAssertEqual(takes.first?.metadata.sampleRate, 16_000)
+        XCTAssertEqual(takes.first?.durationSeconds, 0.2)
     }
 
     func testSuccessfulRestartResumesCheckpointingAtTheNewRateUnderThePlainTakeId() {

@@ -24,6 +24,9 @@ final class AudioCaptureService {
     private let lock = NSLock()
     private var buffers: [AVAudioPCMBuffer] = []
     private var inputSelection = InputSelection()
+    private var interruptedBuffers: [[AVAudioPCMBuffer]] = []
+    private var captureDeviceUID: String?
+    private var acceptsCaptureBuffers = true
     private var isCapturing = false
     var isCaptureActive: Bool {
         lock.lock()
@@ -213,13 +216,18 @@ final class AudioCaptureService {
     @discardableResult
     func startCapture(sessionId: SessionID? = nil, edgeName: String = "", preferredChannels: [String: Int] = [:]) -> Bool {
         var selection = InputSelection()
+        var deviceUID: String?
         if isEngineRunning, let input = Self.inputChannels(forUID: activeDeviceUID) {
+            deviceUID = input.uid
             selection = InputSelection(channels: input.channels, preferred: preferredChannels[input.uid])
             guard !selection.indices(count: input.channels.count).isEmpty else { return false }
         }
 
         lock.lock()
         inputSelection = selection
+        captureDeviceUID = deviceUID
+        acceptsCaptureBuffers = true
+        interruptedBuffers.removeAll()
         buffers.removeAll()
         isCapturing = true
         captureStartTime = Date()
@@ -229,7 +237,7 @@ final class AudioCaptureService {
 
         currentSessionId = sessionId
         currentEdgeName = edgeName
-        checkpointSegmentIndex = 0
+        checkpointQueue.async { [weak self] in self?.checkpointSegmentIndex = 0 }
 
         let sampleRate = sessionId == nil ? 0 : Int(deviceSampleRate)
         if let sessionId, sampleRate > 0 {
@@ -266,14 +274,30 @@ final class AudioCaptureService {
         lock.lock()
         isCapturing = false
         let captured = buffers
+        let earlier = interruptedBuffers
         let selection = inputSelection
         let startTime = captureStartTime
         buffers = []
+        interruptedBuffers = []
         captureStartTime = nil
         lock.unlock()
 
-        finalizeCheckpoint()
+        if !earlier.isEmpty {
+            let joined = Self.joinCaptureSegments(earlier + [captured], selection: selection)
+            if let sessionId = currentSessionId, !joined.isEmpty {
+                persistJoinedCheckpoint(joined, sessionId: sessionId, edgeName: currentEdgeName, interruptions: earlier.count)
+            } else {
+                finalizeCheckpoint()
+            }
+            guard !joined.isEmpty else { return nil }
+            let frames = joined.count / MemoryLayout<Float>.stride
+            HotkeyService.recordDiagnostics("capture joined after engine restart: segments=\(earlier.count + 1) frames16k=\(frames)")
+            return CapturedAudio(data: joined, durationSeconds: Double(frames) / Self.targetSampleRate,
+                                 sampleRate: Int(Self.targetSampleRate), frameCount: frames,
+                                 interruptions: earlier.count)
+        }
 
+        finalizeCheckpoint()
         guard !captured.isEmpty, let startTime else { return nil }
 
         let duration = Date().timeIntervalSince(startTime)
@@ -300,6 +324,33 @@ final class AudioCaptureService {
         )
     }
 
+    private static func joinCaptureSegments(_ segments: [[AVAudioPCMBuffer]], selection: InputSelection) -> Data {
+        var rendered = Data()
+        for segment in segments {
+            guard let sampleRate = segment.first?.format.sampleRate,
+                  let picked = monoTake(from: segment, selection: selection) else { continue }
+            let mono = normalized(picked, sampleRate: sampleRate)
+            rendered.append(resampleTo16kHz(mono.samples, from: sampleRate))
+        }
+        return rendered
+    }
+
+    private func persistJoinedCheckpoint(_ audio: Data, sessionId: SessionID, edgeName: String, interruptions: Int) {
+        checkpointQueue.async { [weak self] in
+            guard let self else { return }
+            // Move the final native-rate part aside before writing the combined
+            // take. If the disk write fails, the old parts are still recoverable.
+            self.finishInterruptedWriter()
+            let id = RecordingCheckpointStore.edgeTakeId(sessionId)
+            guard self.checkpointStore.saveJoinedEdgeTake(id: id, sessionId: sessionId, edgeName: edgeName,
+                                                         sampleRate: Int(Self.targetSampleRate), data: audio,
+                                                         interruptions: interruptions) else { return }
+            for part in 0..<self.checkpointSegmentIndex {
+                self.checkpointStore.deleteLeavingSibling("\(id)-seg\(part + 1)")
+            }
+        }
+    }
+
     /// Cancel the active capture, discard buffer and its on-disk checkpoint
     /// (a genuine user cancel / no-audio take is worthless — nothing to
     /// recover).
@@ -308,9 +359,20 @@ final class AudioCaptureService {
         isCapturing = false
         buffers.removeAll()
         captureStartTime = nil
+        interruptedBuffers = []
         lock.unlock()
 
+        let sessionId = currentSessionId
         discardCheckpoint()
+        if let sessionId {
+            checkpointQueue.async { [weak self] in
+                guard let self else { return }
+                let edgeId = RecordingCheckpointStore.edgeTakeId(sessionId)
+                for part in 0..<self.checkpointSegmentIndex {
+                    self.checkpointStore.deleteLeavingSibling("\(edgeId)-seg\(part + 1)")
+                }
+            }
+        }
     }
 
     /// Stops accumulating without discarding the on-disk checkpoint — used
@@ -322,6 +384,7 @@ final class AudioCaptureService {
         isCapturing = false
         buffers.removeAll()
         captureStartTime = nil
+        interruptedBuffers = []
         lock.unlock()
 
         finalizeCheckpoint()
@@ -393,10 +456,11 @@ final class AudioCaptureService {
             lock.lock()
             let capturing = isCapturing
             if capturing {
-                // Buffers from two devices/sample rates cannot be combined
-                // safely. Continue the hold from the recovered device.
-                buffers.removeAll()
-                captureStartTime = Date()
+                // Keep each part with its native format and convert separately
+                // when the user releases the key.
+                if !buffers.isEmpty { interruptedBuffers.append(buffers) }
+                buffers = []
+                acceptsCaptureBuffers = false
                 // A new segment starts here too — any tap buffer
                 // from the old engine that's still in flight must never be
                 // appended to what comes next.
@@ -410,53 +474,34 @@ final class AudioCaptureService {
         }
     }
 
-    /// Called from `stopEngine(preserveCapture: true)` when a
-    /// hold was in progress across an engine/device restart. The writer
-    /// so far recorded valid audio at its own (pre-restart) sample rate —
-    /// letting it keep appending post-restart samples under that same
-    /// label would silently make the file's declared rate false for
-    /// everything after this point. Finalize it as its own, separately
-    /// recoverable segment instead: `.interrupted` (not `.uploaded`)
-    /// documents why it stops short of the full hold, and giving it its
-    /// own `-seg<n>` take id (rather than the session's plain `edgeTakeId`)
-    /// means the session's own outcome-based cleanup (`EdgeRuntime`'s
-    /// `applyCheckpointCleanup`, keyed on `edgeTakeId`) can never delete
-    /// it — nor, for that matter, know to keep it either; it's simply its
-    /// own take from here on, listed in recovery like any other. The
-    /// remainder of the hold after this point is captured in RAM as usual
-    /// (`buffers`, cleared just above) but is not checkpointed — only
-    /// `resumeCheckpointSegmentIfNeeded()` succeeding (the restart worked)
-    /// resumes checkpointing it, under a fresh writer.
+    /// Keep the native-rate part until a complete replacement is durable.
     private func interruptCheckpointSegment() {
-        checkpointQueue.async { [weak self] in
-            guard let self, let writer = self.checkpointWriter else { return }
-            writer.finish(status: .interrupted)
-            self.checkpointSegmentIndex += 1
-            let segmentId = "\(writer.takeId)-seg\(self.checkpointSegmentIndex)"
-            self.checkpointStore.rename(writer.takeId, to: segmentId)
-            self.checkpointWriter = nil
-        }
+        checkpointQueue.async { [weak self] in self?.finishInterruptedWriter() }
     }
 
-    /// After a successful engine/device restart, if a hold was
-    /// still in progress (`interruptCheckpointSegment` above already ran),
-    /// start a fresh writer for the rest of it — at the new device's rate,
-    /// under the session's plain `edgeTakeId` again (this is "the"
-    /// checkpoint for the current hold once more, exactly as if it had
-    /// started fresh from here; the interrupted segment before it is a
-    /// separate, independently recoverable take). A restart that instead
-    /// fails (no device, permission lost) never reaches this — the hold
-    /// simply goes uncheckpointed for its remainder, same as if checkpoints
-    /// didn't exist, and `buffers` (in RAM) is all `stopCapture()` has to
-    /// work with when it eventually stops. Internal (not private) so
-    /// `AudioCaptureServiceTests` can drive it directly, without needing a
-    /// real `engine.start()` to succeed on the test host.
+    private func finishInterruptedWriter() {
+        guard let writer = checkpointWriter else { return }
+        writer.finish(status: .interrupted)
+        checkpointSegmentIndex += 1
+        let segmentId = "\(writer.takeId)-seg\(checkpointSegmentIndex)"
+        checkpointStore.rename(writer.takeId, to: segmentId)
+        checkpointWriter = nil
+    }
+
     func resumeCheckpointSegmentIfNeeded() {
         lock.lock()
-        let capturing = isCapturing
+        let active = isCapturing
         let generation = captureGeneration
+        let previousDevice = captureDeviceUID
         lock.unlock()
-        guard capturing, let sessionId = currentSessionId else { return }
+
+        guard active else { return }
+        let selectedDevice = isEngineRunning ? Self.inputChannels(forUID: activeDeviceUID)?.uid : nil
+        guard previousDevice == nil || previousDevice == selectedDevice else { return }
+        lock.lock()
+        acceptsCaptureBuffers = true
+        lock.unlock()
+        guard let sessionId = currentSessionId else { return }
         let sampleRate = Int(deviceSampleRate)
         guard sampleRate > 0 else { return }
         beginCheckpointWriter(
@@ -516,7 +561,7 @@ final class AudioCaptureService {
     func beginHandlingAudioBuffer() -> Int? {
         lock.lock()
         defer { lock.unlock() }
-        return isCapturing ? captureGeneration : nil
+        return isCapturing && acceptsCaptureBuffers ? captureGeneration : nil
     }
 
     /// Re-validates `generation` against current state and appends `copy`
@@ -528,7 +573,7 @@ final class AudioCaptureService {
     /// now.
     func finishHandlingAudioBuffer(_ copy: AVAudioPCMBuffer, generation: Int) {
         lock.lock()
-        let stillValid = isCapturing && captureGeneration == generation
+        let stillValid = isCapturing && acceptsCaptureBuffers && captureGeneration == generation
         let selection = inputSelection
         if stillValid {
             buffers.append(copy)
@@ -963,6 +1008,7 @@ struct CapturedAudio {
     let durationSeconds: Double
     let sampleRate: Int  // always 16000
     let frameCount: Int
+    var interruptions: Int = 0
 }
 
 enum AudioCaptureError: Error, LocalizedError {
