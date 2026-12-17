@@ -60,9 +60,11 @@ struct WelcomeView: View {
                         Spacer()
                         switch next {
                         case .permissions:
-                            Text("Allow the three permissions above to dictate.")
-                                .font(.dsSecondary)
-                                .foregroundStyle(Color.dsTextSecondary)
+                            if let missing = permissions.firstMissing {
+                                Text("Next, allow \(missing.name).")
+                                    .font(.dsSecondary)
+                                    .foregroundStyle(Color.dsTextSecondary)
+                            }
                         case .speech:
                             Button("Set up speech…") { showSpeechSetup = true }
                                 .buttonStyle(.dsPrimary)
@@ -132,12 +134,14 @@ struct WelcomeView: View {
             }
 
             step(number: 3, done: speech.ready, title: "Turn your speech into text") {
-                Label(speech.ready ? BrandVoice.speechReady : speech.text, systemImage: speech.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
-                    .font(.dsBody)
-                    .foregroundStyle(speech.ready ? Color.dsTextPrimary : Color.dsWarning)
-                    .fixedSize(horizontal: false, vertical: true)
+                if speech.ready || !settings.speechSources.isEmpty {
+                    Label(speech.ready ? BrandVoice.speechReady : speech.text, systemImage: speech.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
+                        .font(.dsBody)
+                        .foregroundStyle(speech.ready ? Color.dsTextPrimary : Color.dsWarning)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 if !speech.ready {
-                    Text("Choose a speech model for this Mac. Dictator suggests one that fits, then shows its download progress.")
+                    Text("Download the suggested speech model to dictate on this Mac.")
                         .font(.dsBody)
                         .foregroundStyle(Color.dsTextSecondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -283,12 +287,14 @@ struct WelcomePermissions: Equatable {
     // even though `microphone` remains false.
     var microphoneCanRequest = true
 
-    var firstMissingSettingsAnchor: String? {
-        if !microphone { return "Privacy_Microphone" }
-        if !inputMonitoring { return "Privacy_ListenEvent" }
-        if !accessibility { return "Privacy_Accessibility" }
+    var firstMissing: (name: String, anchor: String)? {
+        if !microphone { return ("Microphone", "Privacy_Microphone") }
+        if !inputMonitoring { return ("Input Monitoring", "Privacy_ListenEvent") }
+        if !accessibility { return ("Accessibility", "Privacy_Accessibility") }
         return nil
     }
+
+    var firstMissingSettingsAnchor: String? { firstMissing?.anchor }
 
     static func current() -> WelcomePermissions {
         WelcomePermissions(

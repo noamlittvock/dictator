@@ -71,6 +71,17 @@ final class FirstUseTests: XCTestCase {
         XCTAssertEqual(service.engineReplacementCount, 2)
     }
 
+    func testWelcomeGuidesOnePermissionAtATime() {
+        var access = WelcomePermissions(microphone: false, inputMonitoring: false, accessibility: false)
+        XCTAssertEqual(access.firstMissing?.name, "Microphone")
+        access.microphone = true
+        XCTAssertEqual(access.firstMissing?.name, "Input Monitoring")
+        access.inputMonitoring = true
+        XCTAssertEqual(access.firstMissing?.name, "Accessibility")
+        access.accessibility = true
+        XCTAssertNil(access.firstMissing)
+    }
+
     func testWelcomeNeedsPermissionsSpeechAndWorkingRecordingBeforeCompletion() {
         let allowed = WelcomePermissions(microphone: true, inputMonitoring: true, accessibility: true)
         for missing in [\WelcomePermissions.microphone, \.inputMonitoring, \.accessibility] {
