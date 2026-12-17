@@ -362,7 +362,7 @@ final class HotkeyService {
     /// Under XCTest the default is a temporary file, so test runs never write
     /// lines into the real log in `~/Library/Logs/Dictator`.
     static var diagnosticsPath: URL = {
-        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+        if NSClassFromString("XCTestCase") != nil || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
             return FileManager.default.temporaryDirectory
                 .appendingPathComponent("dictator-tests-\(ProcessInfo.processInfo.processIdentifier)/hotkey.log")
         }
