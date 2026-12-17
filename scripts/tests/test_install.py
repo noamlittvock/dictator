@@ -1,4 +1,5 @@
 """Installer and capture hook fixtures: temporary folders only, signing mocked."""
+import json
 import os
 import re
 from pathlib import Path
@@ -25,7 +26,7 @@ class InstallTests(unittest.TestCase):
         self.tool('codesign', '''echo "codesign $*" >> "$MOCK_CALLS"
 case "$*" in
   *--verify*) [ "${MOCK_UNSIGNED:-0}" = 0 ] ;;
-  *--verbose=4*) echo "TeamIdentifier=${MOCK_TEAM:-ABCDE12345}" >&2 ;;
+  *--verbose=4*) echo "Identifier=${MOCK_ID:-dev.noamlitt.dictator}" >&2; echo "TeamIdentifier=${MOCK_TEAM:-ABCDE12345}" >&2 ;;
   *-r-*) echo "designated => ${MOCK_REQUIREMENT:-stable identity}" >&2 ;;
 esac''')
         self.tool('spctl', 'echo "spctl $*" >> "$MOCK_CALLS"; exit "${MOCK_GATEKEEPER:-0}"')
@@ -91,12 +92,77 @@ exec /bin/cp "$@"''')
     def downloaded(self):
         self.env.pop('DICTATOR_ASSET')
         self.env['MOCK_ASSET'] = str(self.asset)
-        self.tool('curl', '''case "$*" in
-  *releases/latest*) printf '%s\\n' '{' '  "tag_name": "v1.2.3",' '  "assets": [{"url": "https://api.github.com/repos/example/releases/assets/123", "name": "Dictator-1.2.3-macOS-arm64.zip"}]' '}' ;;
-  *) exit 0 ;;
-esac''')
+        self.env.pop('GITHUB_TOKEN', None)
+        self.env['MOCK_RELEASE'] = json.dumps({
+            'tag_name': 'v1.2.3',
+            'assets': [
+                {'url': 'https://api.github.com/repos/example/releases/assets/123',
+                 'name': 'Dictator-1.2.3-macOS-arm64.zip', 'id': 123},
+                {'url': 'https://api.github.com/repos/example/releases/assets/456',
+                 'name': 'appcast.xml', 'id': 456},
+            ]
+        }, indent=2)
+        self.tool('curl', """case "$*" in
+  *releases/latest*) printf '%s\n' "$MOCK_RELEASE" ;;
+  *releases/assets/123) echo "download 123" >> "$MOCK_CALLS" ;;
+  *) echo "wrong download" >&2; exit 1 ;;
+esac""")
         self.tool('ditto', '''mkdir -p "$4"
 exec /bin/cp -R "$MOCK_ASSET" "$4/"''')
+
+    def test_piped_installer_selects_zip_even_when_feed_is_last(self):
+        self.downloaded()
+        script = (ROOT / 'install.sh').read_text()
+        result = subprocess.run(['/bin/sh'], env=self.env, input=script, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('download 123', self.calls.read_text())
+        self.assertEqual(self.marker(), 'new')
+
+    def test_missing_archive_explains_how_to_download_manually(self):
+        self.downloaded()
+        self.env['MOCK_RELEASE'] = '{"tag_name":"v1.2.3","assets":[]}'
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('github.com/noamlittvock/dictator/releases', result.stderr)
+        self.assertFalse((self.apps / 'Dictator.app').exists())
+
+    def test_verification_failure_after_copy_keeps_the_previous_app(self):
+        self.downloaded()
+        self.make_app(self.apps / 'Dictator.app', 'old')
+        self.tool('spctl', """case "$*" in *"$DICTATOR_INSTALL_DIR"*) exit 1 ;; esac""")
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.marker(), 'old')
+        self.assertEqual(self.leftovers(), [])
+
+    def test_failed_local_signing_does_not_replace_a_working_app(self):
+        self.make_app(self.apps / 'Dictator.app', 'old')
+        self.tool('codesign', 'exit 1')
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.marker(), 'old')
+        self.assertEqual(self.leftovers(), [])
+
+    def test_rosetta_terminal_on_apple_silicon_is_supported(self):
+        self.tool('uname', 'case "$1" in -s) echo Darwin;; -m) echo x86_64;; esac')
+        self.tool('sysctl', 'echo 1')
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.marker(), 'new')
+
+    def test_intel_mac_is_rejected_before_installing(self):
+        self.tool('uname', 'case "$1" in -s) echo Darwin;; -m) echo x86_64;; esac')
+        self.tool('sysctl', 'exit 1')
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Apple silicon', result.stderr)
+        self.assertFalse((self.apps / 'Dictator.app').exists())
+
+    def test_failed_final_move_rolls_back(self):
+        self.make_app(self.apps / 'Dictator.app', 'old')
+        self.tool('mv', """case "$1" in */.dictator-update.*/Dictator.app) exit 1 ;; esac
+exec /bin/mv "$@" """)
+        self.assertNotEqual(self.install().returncode, 0)
+        self.assertEqual(self.marker(), 'old')
+        self.assertEqual(self.leftovers(), [])
 
     def test_local_asset_keeps_permissive_signing_and_labels_local_build(self):
         # Verification fails until the mock ad hoc signer marks this build signed.
@@ -144,6 +210,14 @@ esac''')
         self.assertNotIn('xattr', calls)
         self.assertNotIn('--sign', calls)
 
+    def test_another_app_from_the_same_team_is_refused(self):
+        self.downloaded()
+        self.env['MOCK_ID'] = 'dev.example.unrelated'
+        result = self.install()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('isn’t Dictator', result.stderr)
+        self.assertFalse((self.apps / 'Dictator.app').exists())
+
     def test_downloaded_team_id_mismatch_is_refused(self):
         self.downloaded()
         self.env['MOCK_TEAM'] = 'OTHER12345'
@@ -155,7 +229,7 @@ esac''')
     def test_changed_identity_explains_permission_transition(self):
         self.make_app(self.apps / 'Dictator.app', 'old')
         self.tool('codesign', '''case "$*" in
-  *-r-*) case "$*" in *"$DICTATOR_INSTALL_DIR"*) echo 'designated => old identity';; *) echo 'designated => new identity';; esac ;;
+  *-r-*) case "$*" in *"$DICTATOR_INSTALL_DIR/Dictator.app") echo 'designated => old identity';; *) echo 'designated => new identity';; esac ;;
 esac''')
         result = self.install()
         self.assertEqual(result.returncode, 0, result.stderr)

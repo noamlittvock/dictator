@@ -17,7 +17,7 @@
 #      Monitoring permissions and downloads the speech model you choose.
 #      (DICTATOR_NO_LAUNCH=1 skips this.)
 #
-# GITHUB_TOKEN is sent to the GitHub API when set; it is needed while the repository is private.
+# An optional GITHUB_TOKEN increases the GitHub API rate limit.
 set -eu
 
 REPO="noamlittvock/dictator"
@@ -26,6 +26,7 @@ EXPECTED_TEAM_ID="8GUV9GH4CN"
 INSTALL_DIR="${DICTATOR_INSTALL_DIR:-/Applications}"
 ASSET="${DICTATOR_ASSET:-}"
 YES=0
+MANUAL="Download the Mac ZIP from https://github.com/$REPO/releases/latest and drag Dictator to Applications."
 
 for arg in "$@"; do
   case "$arg" in
@@ -75,7 +76,7 @@ say ""
 
 # 1. This Mac.
 [ "$(uname -s)" = "Darwin" ] || fail "Dictator runs on macOS."
-[ "$(uname -m)" = "arm64" ] || fail "Dictator needs an Apple silicon Mac."
+[ "$(uname -m)" = "arm64" ] || [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ] || fail "Dictator needs an Apple silicon Mac."
 major=$(sw_vers -productVersion | cut -d. -f1)
 [ "$major" -ge 14 ] || fail "Dictator needs macOS 14 or later (this Mac runs $(sw_vers -productVersion))."
 say "This Mac: macOS $(sw_vers -productVersion), Apple silicon."
@@ -98,18 +99,31 @@ else
   ask "Download the latest Dictator release from GitHub?" || exit 0
   auth=""
   [ -n "${GITHUB_TOKEN:-}" ] && auth="Authorization: Bearer $GITHUB_TOKEN"
-  release=$(curl -fsSL ${auth:+-H "$auth"} -H "Accept: application/vnd.github+json" "https://api.github.com/repos/$REPO/releases/latest") \
-    || fail "could not read the latest release (private repository? set GITHUB_TOKEN)."
-  tag=$(printf '%s' "$release" | sed -n 's/^ *"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
-  # The asset's own API URL (…/releases/assets/<id>) sits in the same object as its name.
-  asset_id=$(printf '%s' "$release" | tr -d '\n' | sed 's/},{/}\n{/g' | grep '"name": *"Dictator-[^"]*-macOS-arm64.zip"' | sed -n 's/.*"url": *"[^"]*\/releases\/assets\/\([0-9]*\)".*/\1/p' | head -n 1)
-  [ -n "$asset_id" ] || fail "release $tag has no Dictator-*-macOS-arm64.zip."
+  metadata="$work/release.json"
+  curl -fsSL --retry 2 --connect-timeout 15 ${auth:+-H "$auth"} -H "Accept: application/vnd.github+json" \
+    "https://api.github.com/repos/$REPO/releases/latest" > "$metadata" \
+    || fail "Couldn’t check GitHub for updates. $MANUAL"
+  # macOS plutil reads JSON. Keep the ID paired with its own name, regardless
+  # of whitespace, key order or which asset (including appcast.xml) comes last.
+  tag=$(plutil -extract tag_name raw -expect string "$metadata") || fail "Invalid release information. $MANUAL"
+  count=$(plutil -extract assets raw -expect array "$metadata") || fail "Missing release files. $MANUAL"
+  index=0
+  asset_id=""
+  while [ "$index" -lt "$count" ]; do
+    name=$(plutil -extract "assets.$index.name" raw -expect string "$metadata") || fail "Invalid release file. $MANUAL"
+    if [ "$name" = "Dictator-${tag#v}-macOS-arm64.zip" ]; then
+      asset_id=$(plutil -extract "assets.$index.id" raw -expect integer "$metadata") || fail "Missing file ID. $MANUAL"
+      break
+    fi
+    index=$((index + 1))
+  done
+  [ -n "$asset_id" ] || fail "Release $tag has no matching Mac ZIP. $MANUAL"
   say "Downloading Dictator ${tag}…"
-  curl -fsSL ${auth:+-H "$auth"} -H "Accept: application/octet-stream" -o "$work/Dictator.zip" \
-    "https://api.github.com/repos/$REPO/releases/assets/$asset_id" || fail "download failed."
-  ditto -x -k "$work/Dictator.zip" "$work/unzipped"
+  curl -fsSL --retry 2 --connect-timeout 15 ${auth:+-H "$auth"} -H "Accept: application/octet-stream" -o "$work/Dictator.zip" \
+    "https://api.github.com/repos/$REPO/releases/assets/$asset_id" || fail "Download failed. $MANUAL"
+  ditto -x -k "$work/Dictator.zip" "$work/unzipped" || fail "Couldn’t unpack the download. $MANUAL"
   app=$(find "$work/unzipped" -maxdepth 2 -name Dictator.app -type d | head -n 1)
-  [ -n "$app" ] || fail "the download holds no Dictator.app."
+  [ -n "$app" ] || fail "The download holds no Dictator.app. $MANUAL"
 fi
 
 # Validate downloads before changing the installed app. Never repair a release's
@@ -117,7 +131,10 @@ fi
 verify_release() {
   codesign --verify --deep --strict "$1" || fail "This download's signature could not be verified. Download a signed Dictator release again."
   spctl --assess --type execute "$1" || fail "macOS did not approve this download. Use a notarized Dictator release."
-  team=$(codesign -dv --verbose=4 "$1" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+  identity=$(codesign -dv --verbose=4 "$1" 2>&1) || fail "Couldn’t read the app identity. $MANUAL"
+  identifier=$(printf '%s\n' "$identity" | sed -n 's/^Identifier=//p')
+  [ "$identifier" = "dev.noamlitt.dictator" ] || fail "This download isn’t Dictator. $MANUAL"
+  team=$(printf '%s\n' "$identity" | sed -n 's/^TeamIdentifier=//p')
   [ -n "$team" ] && [ "$team" != "not set" ] || fail "This download has no Developer ID team. Download a signed Dictator release."
   if [ -n "$EXPECTED_TEAM_ID" ] && [ "$team" != "$EXPECTED_TEAM_ID" ]; then
     fail "This download's signing team does not match Dictator's expected team. Do not install it; download the official release again."
@@ -128,14 +145,28 @@ if [ -z "$ASSET" ]; then verify_release "$app"; fi
 # 3. Install.
 dest="$INSTALL_DIR/Dictator.app"
 ask "Install Dictator to $INSTALL_DIR?" || exit 0
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" || fail "Can’t create $INSTALL_DIR. $MANUAL"
+if [ -L "$dest" ] || { [ -e "$dest" ] && [ ! -d "$dest" ]; }; then
+  fail "Move the existing file or link at $dest aside and try again."
+fi
 # Copied in full beside the destination first, so a failed copy (a full disk,
-# say) leaves the working app alone. No .app name, or Launch Services sees a rival.
-staged="$INSTALL_DIR/.dictator-update.$$"
-cp -R "$app" "$staged" || fail "couldn't copy Dictator into $INSTALL_DIR. Your current Dictator is untouched."
+# say) leaves the working app alone. Verify the staged bundle before quitting or moving the old app.
+staged=$(mktemp -d "$INSTALL_DIR/.dictator-update.XXXXXX") || fail "Can’t write to $INSTALL_DIR. $MANUAL"
+candidate="$staged/Dictator.app"
+cp -R "$app" "$candidate" || fail "couldn't copy Dictator into $INSTALL_DIR. Your current Dictator is untouched."
+if [ -n "$ASSET" ]; then
+  xattr -dr com.apple.quarantine "$candidate" 2>/dev/null || true
+  if ! codesign --verify --deep --strict "$candidate" >/dev/null 2>&1; then
+    say "Signing this local build for this Mac…"
+    codesign --force --deep --sign - "$candidate"
+  fi
+  codesign --verify --deep --strict "$candidate" || fail "the copied app's signature does not verify."
+else
+  verify_release "$candidate"
+fi
 if [ -d "$dest" ]; then
   old_identity=$(codesign -d -r- "$dest" 2>&1 | sed -n '/^designated =>/p' || true)
-  new_identity=$(codesign -d -r- "$app" 2>&1 | sed -n '/^designated =>/p' || true)
+  new_identity=$(codesign -d -r- "$candidate" 2>&1 | sed -n '/^designated =>/p' || true)
   if [ "$old_identity" != "$new_identity" ]; then
     say "The signing identity is changing. macOS will ask for Microphone, Accessibility and Input Monitoring access again on this Mac."
   fi
@@ -143,26 +174,16 @@ if [ -d "$dest" ]; then
     say "Quitting the running Dictator…"
     quit_dictator
   fi
-  previous="$INSTALL_DIR/.dictator-previous.$$"
+  previous="$INSTALL_DIR/.dictator-previous.${staged##*.}"
+  [ ! -e "$previous" ] && [ ! -L "$previous" ] || fail "Update folder already exists. Try again."
   mv "$dest" "$previous"
-  if ! mv "$staged" "$dest"; then
-    mv "$previous" "$dest"
-    fail "couldn't put the new Dictator in place. Your current Dictator is back where it was."
+  if ! mv "$candidate" "$dest"; then
+    mv "$previous" "$dest" || fail "Couldn’t restore Dictator. Your previous app is at $previous."
+    fail "Couldn’t update Dictator. Your current Dictator is back where it was."
   fi
   rm -rf "$previous"
 else
-  mv "$staged" "$dest"
-fi
-staged=""
-if [ -n "$ASSET" ]; then
-  xattr -dr com.apple.quarantine "$dest" 2>/dev/null || true
-  if ! codesign --verify --deep --strict "$dest" >/dev/null 2>&1; then
-    say "Signing this local build for this Mac…"
-    codesign --force --deep --sign - "$dest"
-  fi
-  codesign --verify --deep --strict "$dest" || fail "the installed app's signature does not verify."
-else
-  verify_release "$dest"
+  mv "$candidate" "$dest"
 fi
 version=$(defaults read "$dest/Contents/Info.plist" CFBundleShortVersionString 2>/dev/null || echo "?")
 say "Installed Dictator $version at $dest."
@@ -195,5 +216,7 @@ say "To remove it later: uninstall.sh from this repository, or drag Dictator out
 if [ "${DICTATOR_NO_LAUNCH:-0}" = 1 ] || [ "$INSTALL_DIR" != "/Applications" ]; then
   say "Not opening the app (DICTATOR_NO_LAUNCH or a custom install folder)."
 else
-  ask "Open Dictator now?" && open "$dest"
+  if ask "Open Dictator now?"; then
+    open "$dest" || fail "Dictator was installed. Open $dest from Finder to finish setup."
+  fi
 fi

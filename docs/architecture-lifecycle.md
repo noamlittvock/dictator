@@ -4,7 +4,7 @@
 
 ## First use and saved recordings
 
-The welcome screen offers local speech setup through the existing Add an AI model flow, with a memory-based recommendation and explicit download action. Typed history is an unchecked optional next step. Readiness requires this Mac’s recording permissions and either an installed model on an online Mac or a reachable speech server from the configured source list; a configured address alone is not evidence of readiness.
+The welcome screen offers local speech setup through the existing Add an AI model flow, with a memory-based recommendation and explicit download action. Choosing **Finish setup later** dismisses the sheet without setting `didCompleteWelcome` or starting permission requests. Home offers **Resume setup** and the next launch reopens Welcome. Only a ready Mac gets the completion action, optional fields and unchecked typed-history option. Readiness requires this Mac’s recording permissions and either an installed model on an online Mac or a reachable speech server from the configured source list; a configured address alone is not evidence of readiness.
 
 Home shows the count of recoverable recordings, a retry action for the newest, and a link to review all of them in History & Privacy. Each recording shows its removal date from the same 14-day retention constant used by startup pruning. The 512 MiB aggregate limit can remove older recordings sooner. Recovery keeps using the existing local store, history save and clipboard path; it never pastes into the formerly focused app.
 

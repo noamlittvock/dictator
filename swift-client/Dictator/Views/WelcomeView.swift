@@ -27,24 +27,53 @@ struct WelcomeView: View {
     }
 
     var body: some View {
+        let speech = DictationReadiness.current(viewModel: viewModel, includeRecordingAccess: false)
+        let overall = DictationReadiness.current(viewModel: viewModel)
+        let next = WelcomeStep(permissions: permissions, speechReady: speech.ready, ready: overall.ready)
         VStack(spacing: 0) {
-            ScrollView { welcomeContent }
+            ScrollView {
+                VStack(spacing: 0) {
+                    WelcomeBrandHeader()
+                    welcomeSteps(next: next, speech: speech, overall: overall).padding(DSSpace.l)
+                }
+            }
             Rectangle().fill(Color.dsDivider).frame(height: 1)
             VStack(alignment: .leading, spacing: DSSpace.s) {
-                VStack(alignment: .leading, spacing: DSSpace.hair) {
+                if next == .ready {
                     Toggle("Also choose apps where my typing is saved", isOn: $wantsTypedHistory)
                         .font(.dsBody)
                     Text("Optional. Nothing you type is kept until you choose apps.")
                         .font(.dsSecondary)
                         .foregroundStyle(Color.dsTextSecondary)
                 }
-                HStack(spacing: DSSpace.xs) {
-                    Spacer()
-                    Button(wantsTypedHistory ? "Choose apps…" : (DictationReadiness.current(viewModel: viewModel).ready ? BrandVoice.startDictating : "Finish setup later")) {
-                        finish(wantsTypedHistory: wantsTypedHistory)
+                HStack(spacing: DSSpace.s) {
+                    if next == .ready {
+                        Spacer()
+                        Button(wantsTypedHistory ? "Choose apps…" : BrandVoice.startDictating) {
+                            finish(wantsTypedHistory: wantsTypedHistory)
+                        }
+                        .buttonStyle(.dsPrimary)
+                        .keyboardShortcut(.defaultAction)
+                    } else {
+                        Button("Finish setup later") { onFinish(false) }
+                            .buttonStyle(.dsQuiet)
+                        Spacer()
+                        switch next {
+                        case .permissions:
+                            Text("Allow the three permissions above to dictate.")
+                                .font(.dsSecondary)
+                                .foregroundStyle(Color.dsTextSecondary)
+                        case .speech:
+                            Button("Set up speech…") { showSpeechSetup = true }
+                                .buttonStyle(.dsPrimary)
+                                .keyboardShortcut(.defaultAction)
+                        case .recording:
+                            Button("Try again") { viewModel.retrySetup() }
+                                .buttonStyle(.dsPrimary)
+                        case .ready:
+                            EmptyView()
+                        }
                     }
-                    .buttonStyle(DictationReadiness.current(viewModel: viewModel).ready ? .dsPrimary : .dsSecondary)
-                    .keyboardShortcut(.defaultAction)
                 }
             }
             .padding(DSSpace.l)
@@ -68,14 +97,7 @@ struct WelcomeView: View {
         }
     }
 
-    private var welcomeContent: some View {
-        VStack(spacing: 0) {
-            WelcomeBrandHeader()
-            welcomeSteps.padding(DSSpace.l)
-        }
-    }
-
-    private var welcomeSteps: some View {
+    private func welcomeSteps(next: WelcomeStep, speech: DictationReadiness, overall: DictationReadiness) -> some View {
         VStack(alignment: .leading, spacing: DSSpace.l) {
             step(number: 1, done: true, title: "Your dictation key") {
                 HStack(spacing: DSSpace.xs) {
@@ -92,7 +114,7 @@ struct WelcomeView: View {
                         "Microphone", why: "So Dictator can hear you while you hold the key.",
                         granted: permissions.microphone, canRequest: permissions.microphoneCanRequest, settingsAnchor: "Privacy_Microphone"
                     ) {
-                        viewModel.requestMicrophoneAccess { _ in refresh() }
+                        viewModel.requestMicrophoneAccess { _ in refresh(microphoneHandled: true) }
                     }
                     permissionRow(
                         "Input Monitoring", why: "So Dictator notices when you press the dictation key.",
@@ -109,19 +131,25 @@ struct WelcomeView: View {
                 }
             }
 
-            step(number: 3, done: DictationReadiness.current(viewModel: viewModel, includeRecordingAccess: false).ready, title: "Turn your speech into text") {
-                let status = DictationReadiness.current(viewModel: viewModel, includeRecordingAccess: false)
-                Label(status.ready ? BrandVoice.speechReady : status.text, systemImage: status.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
+            step(number: 3, done: speech.ready, title: "Turn your speech into text") {
+                Label(speech.ready ? BrandVoice.speechReady : speech.text, systemImage: speech.ready ? "checkmark.circle.fill" : "exclamationmark.circle")
                     .font(.dsBody)
-                    .foregroundStyle(status.ready ? Color.dsTextPrimary : Color.dsWarning)
+                    .foregroundStyle(speech.ready ? Color.dsTextPrimary : Color.dsWarning)
                     .fixedSize(horizontal: false, vertical: true)
-                if !status.ready {
+                if !speech.ready {
                     Text("Choose a speech model for this Mac. Dictator suggests one that fits, then shows its download progress.")
                         .font(.dsBody)
                         .foregroundStyle(Color.dsTextSecondary)
                         .fixedSize(horizontal: false, vertical: true)
-                    Button("Set up speech…") { showSpeechSetup = true }
-                        .controlSize(.large)
+                    if next == .permissions {
+                        Button("Set up speech…") { showSpeechSetup = true }
+                            .controlSize(.large)
+                    }
+                } else if next == .recording {
+                    Text(overall.text)
+                        .font(.dsBody)
+                        .foregroundStyle(Color.dsWarning)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if CleanupStatus.evaluate(refineLevel: settings.refineLevel, routing: settings.setupRouting, snapshot: viewModel.setupSnapshot) == .notSetUp {
                     Text("Clean-up is optional and needs an AI model; add one later in Your Macs.")
@@ -130,39 +158,44 @@ struct WelcomeView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            step(number: 4, done: fieldsSaved, title: "Which fields apply? Optional") {
-                if fieldsSaved {
-                    Text("You can change your fields in Dictionary.")
-                        .font(.dsBody).foregroundStyle(Color.dsTextSecondary)
-                } else {
-                    Text("Dictator works without choosing a field. Choose any you use.")
-                        .font(.dsBody).foregroundStyle(Color.dsTextSecondary)
-                    DictionaryFieldChips(on: $fields.on, off: $fields.off, automatic: false)
-                    HStack(spacing: DSSpace.s) {
-                        Button("Skip") { fields.finish(use: false, settings: settings); fieldsSaved = true }
-                            .buttonStyle(.dsQuiet)
-                        Button("Use these fields") {
-                            fields.finish(use: true, settings: settings)
-                            fieldsSaved = true
-                        }
-                    }
-                    .controlSize(.regular)
-                }
-            }
-            if DictationReadiness.current(viewModel: viewModel).ready {
+            if next == .ready {
+                optionalFields
                 WelcomeCommandStep()
             }
         }
     }
 
-    private func refresh() {
+    private var optionalFields: some View {
+        step(number: 4, done: fieldsSaved, title: "Which fields apply? Optional") {
+            if fieldsSaved {
+                Text("You can change your fields in Dictionary.")
+                    .font(.dsBody).foregroundStyle(Color.dsTextSecondary)
+            } else {
+                Text("Dictator works without choosing a field. Choose any you use.")
+                    .font(.dsBody).foregroundStyle(Color.dsTextSecondary)
+                DictionaryFieldChips(on: $fields.on, off: $fields.off, automatic: false)
+                HStack(spacing: DSSpace.s) {
+                    Button("Skip") { fields.finish(use: false, settings: settings); fieldsSaved = true }
+                        .buttonStyle(.dsQuiet)
+                    Button("Use these fields") {
+                        fields.finish(use: true, settings: settings)
+                        fieldsSaved = true
+                    }
+                }
+                .controlSize(.regular)
+            }
+        }
+    }
+
+    private func refresh(microphoneHandled: Bool = false) {
         let latest = WelcomePermissions.current()
         guard latest != permissions else { return }
-        let keyAccessNewlyGranted = (latest.inputMonitoring && !permissions.inputMonitoring)
+        let accessNewlyGranted = (!microphoneHandled && latest.microphone && !permissions.microphone)
+            || (latest.inputMonitoring && !permissions.inputMonitoring)
             || (latest.accessibility && !permissions.accessibility)
         permissions = latest
         // A newly granted permission takes effect without relaunching.
-        if keyAccessNewlyGranted { viewModel.retrySetup() }
+        if accessNewlyGranted { viewModel.retrySetup() }
     }
 
     private func finish(wantsTypedHistory: Bool) {
@@ -225,6 +258,19 @@ struct WelcomeView: View {
             }
         }
         .padding(.vertical, DSSpace.s)
+    }
+}
+
+/// Only a ready Mac can complete Welcome. Deferring leaves setup available
+/// on Home without enabling automatic permission requests.
+enum WelcomeStep: Equatable {
+    case permissions, speech, recording, ready
+
+    init(permissions: WelcomePermissions, speechReady: Bool, ready: Bool) {
+        if permissions.firstMissingSettingsAnchor != nil { self = .permissions }
+        else if !speechReady { self = .speech }
+        else if !ready { self = .recording }
+        else { self = .ready }
     }
 }
 

@@ -217,7 +217,8 @@ enum HelpLibrary {
     private static func manual(_ keys: HotkeyTriggers) -> [HelpTopic] {
         [
             HelpTopic(id: "manual-home", tab: .manual, title: "Home", icon: SidebarItem.home.icon, scene: .dictate, blocks: [
-                .items([HelpItem("clock.arrow.circlepath", "**Recent commands:** what ran on this Mac"),
+                .items([HelpItem("mic", "**Resume setup:** finish permissions and choose **Set up speech**"),
+                        HelpItem("clock.arrow.circlepath", "**Recent commands:** what ran on this Mac"),
                         HelpItem("tag", "Click a tag: what was heard, what was typed"),
                         HelpItem("cursorarrow.click.2", "Right-click: fix a word, or delete"),
                         HelpItem("waveform.badge.exclamationmark", "Failed recordings wait here")]),

@@ -4,18 +4,22 @@ You need an Apple silicon Mac running macOS 14 or later.
 
 ## Install
 
+[Download Dictator for Mac](https://noamlitt.com/api/dictator-download). Open the ZIP if your browser hasn’t unpacked it, drag **Dictator** to **Applications** and open it there. If you land on [GitHub Releases](https://github.com/noamlittvock/dictator/releases/latest), choose the file ending in **macOS-arm64.zip** under **Assets**. Skip the source code and appcast files.
+
+Prefer Terminal? This command downloads the same release, checks its signature and macOS approval, installs the app and opens it.
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/noamlittvock/dictator/main/install.sh | sh
 ```
 
-Or download the zip from [Releases](https://github.com/noamlittvock/dictator/releases/latest), unzip it and drag Dictator to Applications. The installer verifies the release's signature and Apple notarization, then walks through optional dependencies.
-
 ## First dictation
 
-1. Open Dictator and follow the welcome screen. Grant Microphone, Accessibility and Input Monitoring access on this Mac.
-2. Choose a Whisper model, or Apple speech recognition on macOS 26+. Model downloads happen once.
-3. For clean-up, install Ollama and choose a model. You can also skip AI clean-up.
-4. Click a text field, hold **Right Option**, speak and release.
+1. Keep the default **Right Option** key. In Welcome, allow **Microphone** so Dictator can hear you, **Input Monitoring** to detect the key, and **Accessibility** to insert text. Return to Dictator after each step in System Settings.
+2. Select **Set up speech**. Keep the recommended Whisper model and choose **Download**. Stay online and leave Dictator open until it finishes. Apple speech recognition is also available on macOS 26 or later.
+3. Choose **Continue** to try the sample. Leave **For every dictation** selected and click **Done**. Finish Welcome. You can skip the optional fields and leave typed history off.
+4. Open a blank note, click in it, hold **Right Option**, say “This is my first note” and let go. Give the model time to load on the first run.
+
+You can dictate on one Mac without an account, Ollama or Tailscale. Add Ollama later if you want AI clean-up.
 
 Change the keys or switch to tap-to-start in **Settings › General**. A recording stops at two minutes and transcribes what you said; start another to continue.
 
@@ -31,6 +35,8 @@ Click a dictation's result on Home to compare what was heard with what was inser
 
 | Problem | Try |
 |---|---|
+| Setup was interrupted | Choose **Resume setup** on Home if available. Otherwise, check **Settings › General** for missing permissions and **Your Macs** for speech models. |
+| A permission prompt doesn’t appear | In **System Settings › Privacy & Security**, open the permission and enable Dictator. Reopen the app if macOS asks. |
 | The key does nothing | Check Input Monitoring access and the keys in Settings › General. |
 | No audio | Check Microphone access and the recording source in Settings › Your Macs. |
 | Text isn't inserted | Check Accessibility access and try a normal text field. Some apps restrict insertion. |

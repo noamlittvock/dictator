@@ -6,6 +6,12 @@ Start with [Dictation](#dictation), [Commands](#commands), [Workspaces](#workspa
 
 The detailed cases below are acceptance criteria; build and automated test commands live in [Development](development.md).
 
+## First launch
+
+- [ ] On a fresh profile, choose **Finish setup later** before granting access. No permission prompt appears. Choose **Resume setup** on Home, defer again and relaunch. Welcome returns.
+- [ ] Deny Microphone once, then enable it in System Settings. Allow Input Monitoring and Accessibility. Confirm **Set up speech** becomes the main action and Return no longer skips setup.
+- [ ] Download the suggested speech model, try the sample and finish without selecting any optional features. Reopen Dictator and confirm Welcome stays closed and typed history is off.
+
 ## Dictation
 
 - [ ] Hold Right ⌥, say a sentence with an "um" in it, let go: clean text appears where the cursor is, and the clipboard holds what it held before.

@@ -4,6 +4,9 @@ All notable changes to Dictator are documented here, following [Keep a Changelog
 
 ## [Unreleased]
 
+- Welcome keeps speech setup in reach and offers **Resume setup** on Home. Choosing **Finish setup later** no longer completes setup or triggers a microphone request.
+- The Terminal installer matches the Mac ZIP to the release version, checks the copied app before replacing an older one and recognizes Apple silicon from a Rosetta terminal.
+
 ## [1.1.0] - 2026-11-08
 
 The first public release.

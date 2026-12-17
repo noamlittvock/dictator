@@ -69,7 +69,15 @@ struct MainWindowView: View {
         case .home:
             VStack(spacing: 0) {
                 HomeBrandHeader(keys: settings.hotkeyTriggers)
-                PromptCaptureSetupBanner().dsPageFrame(.wide)
+                if !settings.didCompleteWelcome {
+                    SettingsNotice(tone: .neutral, text: Text("Finish setting up dictation on this Mac.")) {
+                        Button("Resume setup") { showWelcome = true }
+                            .buttonStyle(.dsPrimary)
+                    }
+                    .dsPageFrame(.wide)
+                } else {
+                    PromptCaptureSetupBanner().dsPageFrame(.wide)
+                }
                 HomeRecoveryNotice().dsPageFrame(.wide)
                 RecentCommandsView()
                 HistoryView(model: historyModel)

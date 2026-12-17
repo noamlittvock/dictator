@@ -26,13 +26,25 @@ Hold **Right ⌥**, speak, let go. Clean text lands at your cursor.
 
 **macOS 14+ · Apple silicon · Free and open source**
 
+**[Download Dictator for Mac ↓](https://noamlitt.com/api/dictator-download)** · [All releases](https://github.com/noamlittvock/dictator/releases)
+
+1. Unzip the download, drag **Dictator** to **Applications**, then open it.
+2. Allow **Microphone**, **Input Monitoring** and **Accessibility** when prompted.
+3. Choose **Set up speech**, keep the suggested model and click **Download**. Wait for it to finish.
+4. Click in a text field, hold **Right Option**, say a sentence and release.
+
+One Mac is enough. You need internet for the first model download. Ollama is optional for AI clean-up, and Tailscale is only for connecting Macs.
+
+<details>
+<summary>Install with Terminal</summary>
+
 ```sh
 curl -fsSL https://raw.githubusercontent.com/noamlittvock/dictator/main/install.sh | sh
 ```
 
-Or [download the Mac app](https://github.com/noamlittvock/dictator/releases/latest) and drag it to Applications.
+The script checks the app’s identity, signature and macOS approval before replacing an existing copy. It opens Dictator for setup.
 
-Open Dictator, grant the permissions it asks for, and choose a speech model. For AI clean-up, install Ollama and pick a model in the app. Then hold Right Option and try a sentence.
+</details>
 
 For commands, turn one on in **Commands** and hold **Right Option + Right Shift**. Both key combinations can be changed in Settings.
 

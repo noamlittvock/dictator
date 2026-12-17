@@ -71,6 +71,18 @@ final class FirstUseTests: XCTestCase {
         XCTAssertEqual(service.engineReplacementCount, 2)
     }
 
+    func testWelcomeNeedsPermissionsSpeechAndWorkingRecordingBeforeCompletion() {
+        let allowed = WelcomePermissions(microphone: true, inputMonitoring: true, accessibility: true)
+        for missing in [\WelcomePermissions.microphone, \.inputMonitoring, \.accessibility] {
+            var partial = allowed
+            partial[keyPath: missing] = false
+            XCTAssertEqual(WelcomeStep(permissions: partial, speechReady: true, ready: false), .permissions)
+        }
+        XCTAssertEqual(WelcomeStep(permissions: allowed, speechReady: false, ready: false), .speech)
+        XCTAssertEqual(WelcomeStep(permissions: allowed, speechReady: true, ready: false), .recording)
+        XCTAssertEqual(WelcomeStep(permissions: allowed, speechReady: true, ready: true), .ready)
+    }
+
     // MARK: Readiness in General
 
     func testConnectedMacWithoutASnapshotIsNotCalledReady() {
